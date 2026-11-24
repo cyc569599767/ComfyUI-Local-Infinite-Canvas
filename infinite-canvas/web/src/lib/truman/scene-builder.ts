@@ -47,21 +47,35 @@ export function detectCastCount(prompt: string): number {
 
 const block = (input: Omit<BlockoutBlock, "id">): BlockoutBlock => ({ id: nanoid(), ...input });
 
-/** 一个站立的人：双腿、躯干、双臂、头，六个方块。shoulders 决定朝向。 */
+/**
+ * 一个站立的人：双腿、躯干、双臂、头，六个方块。shoulders 决定朝向。
+ *
+ * 每个部件都标了 part/side，行走动画据此摆动腿和手臂 —— 没有这个标记
+ * 就只能整体平移，看起来像在滑行。
+ */
 function person(x: number, y: number, z: number, shoulders: "x" | "y", groupId: string, label: string, tone?: BlockoutBlock["tone"]): BlockoutBlock[] {
-    const parts: Array<[number, number, number, number, number, number]> = [
-        [-3, -1.3, 0, 2.6, 2.6, 9],
-        [0.4, -1.3, 0, 2.6, 2.6, 9],
-        [-3.2, -1.8, 9, 6.4, 3.6, 7.5],
-        [-5.2, -1, 9.6, 1.8, 2, 7],
-        [3.4, -1, 9.6, 1.8, 2, 7],
-        [-1.8, -1.8, 16.8, 3.6, 3.6, 3.6],
+    const parts: Array<{
+        u: number;
+        v: number;
+        lift: number;
+        across: number;
+        depth: number;
+        tall: number;
+        part: BlockoutBlock["part"];
+        side?: "left" | "right";
+    }> = [
+        { u: -3, v: -1.3, lift: 0, across: 2.6, depth: 2.6, tall: 9, part: "leg", side: "left" },
+        { u: 0.4, v: -1.3, lift: 0, across: 2.6, depth: 2.6, tall: 9, part: "leg", side: "right" },
+        { u: -3.2, v: -1.8, lift: 9, across: 6.4, depth: 3.6, tall: 7.5, part: "torso" },
+        { u: -5.2, v: -1, lift: 9.6, across: 1.8, depth: 2, tall: 7, part: "arm", side: "left" },
+        { u: 3.4, v: -1, lift: 9.6, across: 1.8, depth: 2, tall: 7, part: "arm", side: "right" },
+        { u: -1.8, v: -1.8, lift: 16.8, across: 3.6, depth: 3.6, tall: 3.6, part: "head" },
     ];
-    return parts.map(([u, v, lift, across, depth, tall]) =>
+    return parts.map(({ u, v, lift, across, depth, tall, part, side }) =>
         block(
             shoulders === "x"
-                ? { x: x + u, y: y + v, z: z + lift, w: across, d: depth, h: tall, tone, groupId, label }
-                : { x: x + v, y: y + u, z: z + lift, w: depth, d: across, h: tall, tone, groupId, label },
+                ? { x: x + u, y: y + v, z: z + lift, w: across, d: depth, h: tall, tone, groupId, label, part, side }
+                : { x: x + v, y: y + u, z: z + lift, w: depth, d: across, h: tall, tone, groupId, label, part, side },
         ),
     );
 }
@@ -353,12 +367,14 @@ export function removeCamera(scene: BlockoutScene, cameraId: string): BlockoutSc
     return { ...scene, cameras: scene.cameras.filter((item) => item.id !== cameraId) };
 }
 
-/**
- * 人物走位：把角色整体平移一段（用于「角色从 A 走到 B」）。
- * 只动 cast-N 组，避免把建筑一起搬走。
- */
+/** 人物走位：把角色整体平移一段（用于「角色从 A 走到 B」）。
+ * 只动 cast-N 组，避免把建筑一起搬走。 */
 export function moveCast(scene: BlockoutScene, dx: number, dy: number, castIndex = 0) {
-    const groupId = `cast-${castIndex}`;
+    return moveCastGroup(scene, `cast-${castIndex}`, dx, dy);
+}
+
+/** 按 groupId 平移角色组：新加的角色用 nanoid 当 groupId，就没有 cast-N 下标可用。 */
+export function moveCastGroup(scene: BlockoutScene, groupId: string, dx: number, dy: number) {
     return {
         ...scene,
         blocks: scene.blocks.map((item) => (item.groupId === groupId ? { ...item, x: item.x + dx, y: item.y + dy } : item)),
@@ -401,7 +417,11 @@ export function castFacing(scene: BlockoutScene, castIndex = 0): "north" | "east
  * 部件（手臂、头）留在原地，人形会散架。
  */
 export function faceCast(scene: BlockoutScene, castIndex: number, facing: "north" | "south" | "east" | "west") {
-    const groupId = `cast-${castIndex}`;
+    return faceCastGroup(scene, `cast-${castIndex}`, facing);
+}
+
+/** 按 groupId 转向：新加的角色用 nanoid 当 groupId，没有 cast-N 下标。 */
+export function faceCastGroup(scene: BlockoutScene, groupId: string, facing: "north" | "south" | "east" | "west" = "north") {
     const bounds = groupBounds(scene, groupId);
     if (!bounds) return scene;
     const wantsNorthSouth = facing === "north" || facing === "south";

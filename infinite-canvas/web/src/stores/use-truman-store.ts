@@ -4,6 +4,7 @@ import { nanoid } from "nanoid";
 
 import { localForageStorage } from "@/lib/localforage-storage";
 import { buildSceneFromPrompt, emptyScene } from "@/lib/truman/scene-builder";
+import type { CastTrack } from "@/lib/truman/animation";
 import type { BlockoutCamera, BlockoutScene } from "@/lib/truman/blockout";
 
 /**
@@ -21,6 +22,8 @@ export type TrumanScene = {
     aspect: string;
     duration: string;
     scene: BlockoutScene;
+    /** 走位关键帧；空数组表示这个场景还没有动画。 */
+    tracks: CastTrack[];
     /** 当前选中的机位，重新打开时接着上次的构图看。 */
     activeCameraId: string;
     createdAt: string;
@@ -32,7 +35,7 @@ type TrumanStore = {
     scenes: TrumanScene[];
     createScene: (input: { prompt: string; aspect: string; duration: string }) => string;
     createEmptyScene: (title?: string) => string;
-    updateScene: (id: string, patch: Partial<Pick<TrumanScene, "title" | "scene" | "activeCameraId" | "aspect" | "duration" | "prompt">>) => void;
+    updateScene: (id: string, patch: Partial<Pick<TrumanScene, "title" | "scene" | "tracks" | "activeCameraId" | "aspect" | "duration" | "prompt">>) => void;
     deleteScene: (id: string) => void;
     duplicateScene: (id: string) => string | null;
 };
@@ -50,7 +53,7 @@ export const useTrumanStore = create<TrumanStore>()(
                 const id = nanoid();
                 const title = prompt.trim().slice(0, 24) || "未命名预演";
                 set((state) => ({
-                    scenes: [{ id, title, prompt, aspect, duration, scene, activeCameraId: scene.cameras[0]?.id || "", createdAt: now, updatedAt: now }, ...state.scenes],
+                    scenes: [{ id, title, prompt, aspect, duration, scene, tracks: [], activeCameraId: scene.cameras[0]?.id || "", createdAt: now, updatedAt: now }, ...state.scenes],
                 }));
                 return id;
             },
@@ -58,7 +61,7 @@ export const useTrumanStore = create<TrumanStore>()(
                 const now = new Date().toISOString();
                 const id = nanoid();
                 const scene = emptyScene();
-                set((state) => ({ scenes: [{ id, title: title || "空白片场", prompt: "", aspect: "16:9", duration: "auto", scene, activeCameraId: scene.cameras[0]?.id || "", createdAt: now, updatedAt: now }, ...state.scenes] }));
+                set((state) => ({ scenes: [{ id, title: title || "空白片场", prompt: "", aspect: "16:9", duration: "auto", scene, tracks: [], activeCameraId: scene.cameras[0]?.id || "", createdAt: now, updatedAt: now }, ...state.scenes] }));
                 return id;
             },
             updateScene: (id, patch) =>
@@ -83,6 +86,8 @@ export const useTrumanStore = create<TrumanStore>()(
                                 cameras: source.scene.cameras.map((item) => ({ ...item, id: nanoid() })),
                             },
                             activeCameraId: "",
+                            // 关键帧也换新 id，并重新指向复制后的角色组。
+                            tracks: source.tracks.map((track) => ({ ...track, keyframes: track.keyframes.map((frame) => ({ ...frame, id: nanoid() })) })),
                             createdAt: now,
                             updatedAt: now,
                         },

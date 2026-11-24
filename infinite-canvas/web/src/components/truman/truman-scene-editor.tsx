@@ -1,13 +1,15 @@
 import { ArrowLeft, Camera, Download, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { Button, Input, Select, Slider, Tooltip } from "antd";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { BlockoutCanvas } from "@/components/truman/blockout-canvas";
 import { BlockoutSvg } from "@/components/truman/blockout-svg";
+import { CastTimeline } from "@/components/truman/cast-timeline";
 import { useTrumanStore, type TrumanScene } from "@/stores/use-truman-store";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { PRIMITIVES, addCamera, addPrimitive, buildSceneFromPrompt, faceCast, moveCast, removeBlock, removeCamera, type BlockoutPrimitive } from "@/lib/truman/scene-builder";
+import { applyAnimation, castAnchor, castGroups, moveKeyframe, movedCastGroups, removeKeyframe, seedTracks, timelineDuration, upsertKeyframe } from "@/lib/truman/animation";
+import { PRIMITIVES, addCamera, addPrimitive, buildSceneFromPrompt, faceCastGroup, moveCastGroup, removeBlock, removeCamera, type BlockoutPrimitive } from "@/lib/truman/scene-builder";
 import { selectedBounds } from "@/lib/truman/pick";
 import type { BlockoutCamera } from "@/lib/truman/blockout";
 import { cn } from "@/lib/utils";
@@ -48,17 +50,54 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
     const [activeCameraId, setActiveCameraId] = useState(scene?.activeCameraId || scene?.scene.cameras[0]?.id || "");
     const [selectedBlockId, setSelectedBlockId] = useState("");
     const [exporting, setExporting] = useState(false);
+    // 播放状态：时间点、是否在播、当前给哪个角色打关键帧。
+    const [time, setTime] = useState(0);
+    const [playing, setPlaying] = useState(false);
+    const [selectedGroupId, setSelectedGroupId] = useState("");
 
     useEffect(() => {
         if (!scene) return;
         setAspect(scene.aspect);
         setActiveCameraId(scene.activeCameraId || scene.scene.cameras[0]?.id || "");
         setSelectedBlockId("");
+        setTime(0);
+        setPlaying(false);
+        setSelectedGroupId(castGroups(scene.scene)[0]?.groupId || "");
     }, [scene?.id]);
 
     const camera = useMemo(() => scene?.scene.cameras.find((item) => item.id === activeCameraId) || scene?.scene.cameras[0], [scene, activeCameraId]);
     const selectedBlock = useMemo(() => scene?.scene.blocks.find((item) => item.id === selectedBlockId), [scene, selectedBlockId]);
     const selectedInfo = useMemo(() => (scene && selectedBlock ? selectedBounds(scene.scene, selectedBlock) : null), [scene, selectedBlock]);
+    const tracks = scene?.tracks || [];
+    const groups = useMemo(() => (scene ? castGroups(scene.scene) : []), [scene]);
+    // 画面按当前时间采样后再渲染：暂停时就是一张静帧，播放时逐帧前进。
+    const animatedScene = useMemo(() => (scene ? applyAnimation(scene.scene, tracks, time) : null), [scene, tracks, time]);
+    const timeline = useMemo(() => timelineDuration(tracks, scene?.duration || "auto"), [tracks, scene?.duration]);
+
+    // 播放循环：用 requestAnimationFrame 而不是 setInterval，
+    // 掉帧时按真实经过时间推进，动画不会越播越慢。
+    const frameRef = useRef<number>(0);
+    const lastTickRef = useRef<number>(0);
+    useEffect(() => {
+        if (!playing) return;
+        lastTickRef.current = performance.now();
+        const step = (now: number) => {
+            const delta = (now - lastTickRef.current) / 1000;
+            lastTickRef.current = now;
+            setTime((current) => {
+                const next = current + delta;
+                // 播到末尾停住并回到 0：预演是循环看走位，不是线性播放器。
+                if (next >= timeline) {
+                    setPlaying(false);
+                    return 0;
+                }
+                return next;
+            });
+            frameRef.current = requestAnimationFrame(step);
+        };
+        frameRef.current = requestAnimationFrame(step);
+        return () => cancelAnimationFrame(frameRef.current);
+    }, [playing, timeline]);
 
     if (!scene || !camera) {
         return (
@@ -74,26 +113,42 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
     const patchCamera = (patch: Partial<BlockoutCamera>) => {
         updateScene(scene.id, { scene: { ...scene.scene, cameras: scene.scene.cameras.map((item) => (item.id === camera.id ? { ...item, ...patch } : item)) } });
     };
+    /**
+     * 走位按钮（前后左右/转向）。
+     *
+     * 语义与「拖角色」一致：动的是**当前时刻的画面**，因此写进关键帧而不是基准场景。
+     * 一开始这里直接改基准场景，结果 t=3 时点「向前」画面纹丝不动 ——
+     * 因为画面读的是关键帧采样，而按钮改的是另一份数据。
+     */
     const setCast = (action: "advance" | "back" | "left" | "right" | "turn") => {
+        const groupId = selectedGroupId || groups[0]?.groupId;
+        if (!groupId) return;
         const delta = 40;
-        const next =
+        const base = animatedScene || scene.scene;
+        const moved =
             action === "advance"
-                ? moveCast(scene.scene, 0, -delta)
+                ? moveCastGroup(base, groupId, 0, -delta)
                 : action === "back"
-                  ? moveCast(scene.scene, 0, delta)
+                  ? moveCastGroup(base, groupId, 0, delta)
                   : action === "left"
-                    ? moveCast(scene.scene, -delta, 0)
+                    ? moveCastGroup(base, groupId, -delta, 0)
                     : action === "right"
-                      ? moveCast(scene.scene, delta, 0)
-                      : faceCast(scene.scene, 0, "north");
-        updateScene(scene.id, { scene: next });
+                      ? moveCastGroup(base, groupId, delta, 0)
+                      : faceCastGroup(base, groupId);
+        const anchor = castAnchor(moved, groupId);
+        if (!anchor) return;
+        const nextTracks = upsertKeyframe(tracks.length ? tracks : seedTracks(scene.scene, []), groupId, time, anchor, { label: castLabel(groupId) });
+        updateScene(scene.id, { tracks: nextTracks });
     };
     const resetScene = () => {
         // 恢复成「按原描述重新生成」的状态：改坏了不必重建整个场景。
         const { scene: rebuilt } = buildSceneFromPrompt(scene.prompt || scene.title);
-        updateScene(scene.id, { scene: rebuilt, activeCameraId: rebuilt.cameras[0]?.id || "" });
+        updateScene(scene.id, { scene: rebuilt, tracks: [], activeCameraId: rebuilt.cameras[0]?.id || "" });
         setActiveCameraId(rebuilt.cameras[0]?.id || "");
         setSelectedBlockId("");
+        setSelectedGroupId(castGroups(rebuilt)[0]?.groupId || "");
+        setTime(0);
+        setPlaying(false);
     };
     const insertPrimitive = (primitive: BlockoutPrimitive) => {
         // 摆在新物件不重叠的位置：沿场地中心附近找一处空位，逐次外移。
@@ -105,6 +160,63 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
         const result = removeBlock(scene.scene, selectedBlockId);
         updateScene(scene.id, { scene: result.scene });
         setSelectedBlockId("");
+    };
+
+    /** 角色组的显示名（「角色 1」而不是 cast-0）。 */
+    const castLabel = (groupId: string) => groups.find((group) => group.groupId === groupId)?.label || groupId;
+
+    /**
+     * 「记录走位」按钮：把当前时刻的角色站位写成关键帧。
+     *
+     * 场景里还没有任何关键帧时先「播种」：给每个角色补一条 t=0 的起始帧，
+     * 否则第一条关键帧落在 t=3s 会让角色在 0–3s 一直停在终点，看起来像瞬移。
+     */
+    const addKeyframeAtCursor = () => {
+        const groupId = selectedGroupId || groups[0]?.groupId;
+        if (!groupId) return;
+        const anchor = castAnchor(animatedScene || scene.scene, groupId);
+        if (!anchor) return;
+        const base = tracks.length ? tracks : seedTracks(scene.scene, []);
+        // 记的是「画面当前显示的位置」，所以取采样后的锚点，而不是基准场景的。
+        updateScene(scene.id, { tracks: upsertKeyframe(base, groupId, time, anchor, { label: castLabel(groupId) }) });
+    };
+
+    /**
+     * 画布拖动结束。
+     *
+     * 两种语义，取决于拖的是谁：
+     * - 拖角色且已有/可建关键帧 → 记成本时刻的关键帧（走位），基准场景不动；
+     * - 拖建筑、车、树等非角色物件 → 直接改基准场景（那是布景，不是表演）。
+     * 之前一刀切「time > 0 时禁止拖动」，等于把「拖角色打关键帧」这条路封死了。
+     */
+    const handleMoveBlock = (next: typeof scene.scene) => {
+        const movedGroups = movedCastGroups(scene.scene, next);
+        // 拖动发生在采样后的画面上，非角色物件的位移要从「采样画面」换回基准场景；
+        // 角色物件的位移直接进关键帧，所以两者分开处理。
+        if (!movedGroups.length) {
+            updateScene(scene.id, { scene: next });
+            return;
+        }
+        const withoutCast = (source: typeof scene.scene) => {
+            // 把角色位置还原成基准值，只保留非角色物件的改动。
+            const base = new Map(scene.scene.blocks.map((item) => [item.id, item]));
+            return {
+                ...source,
+                blocks: source.blocks.map((item) => {
+                    if (!item.part) return item;
+                    const original = base.get(item.id);
+                    return original ? { ...item, x: original.x, y: original.y, z: original.z } : item;
+                }),
+            };
+        };
+        updateScene(scene.id, { scene: withoutCast(next) });
+        let nextTracks = tracks.length ? tracks : seedTracks(scene.scene, []);
+        for (const groupId of movedGroups) {
+            const anchor = castAnchor(next, groupId);
+            if (!anchor) continue;
+            nextTracks = upsertKeyframe(nextTracks, groupId, time, anchor, { label: castLabel(groupId) });
+        }
+        updateScene(scene.id, { tracks: nextTracks });
     };
 
     /** 导出当前机位的 PNG：SVG 序列化后画到 canvas，再下载。 */
@@ -182,23 +294,38 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
             </header>
 
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
-                <div className="flex min-h-0 min-w-0 flex-1 items-center justify-center bg-stone-100 p-6 dark:bg-black/30" data-blockout-frame={scene.id}>
-                    <div
-                        className="max-h-full w-full max-w-4xl overflow-hidden rounded-xl border border-stone-300 bg-gradient-to-b from-stone-200 to-stone-50 shadow-inner dark:border-stone-700 dark:from-stone-900 dark:to-stone-800"
-                        style={{ aspectRatio: aspect.replace(":", " / ") }}
-                    >
-                        <BlockoutCanvas
-                            scene={scene.scene}
-                            camera={camera}
-                            aspect={aspect}
-                            accent={accent}
-                            selectedBlockId={selectedBlockId}
-                            onSelectBlock={setSelectedBlockId}
-                            onMoveBlock={(next) => updateScene(scene.id, { scene: next })}
-                            ariaLabel={`${scene.title} ${camera.name}`}
-                            className="size-full text-stone-500 dark:text-stone-400"
-                        />
+                <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-stone-100 dark:bg-black/30">
+                    <div className="flex min-h-0 flex-1 items-center justify-center p-6" data-blockout-frame={scene.id}>
+                        <div
+                            className="max-h-full w-full max-w-4xl overflow-hidden rounded-xl border border-stone-300 bg-gradient-to-b from-stone-200 to-stone-50 shadow-inner dark:border-stone-700 dark:from-stone-900 dark:to-stone-800"
+                            style={{ aspectRatio: aspect.replace(":", " / ") }}
+                        >
+                            <BlockoutCanvas
+                                scene={animatedScene || scene.scene}
+                                camera={camera}
+                                aspect={aspect}
+                                accent={accent}
+                                selectedBlockId={selectedBlockId}
+                                onSelectBlock={setSelectedBlockId}
+                                onMoveBlock={handleMoveBlock}
+                                ariaLabel={`${scene.title} ${camera.name}`}
+                                className="size-full text-stone-500 dark:text-stone-400"
+                            />
+                        </div>
                     </div>
+                    <CastTimeline
+                        tracks={tracks}
+                        currentTime={time}
+                        duration={timeline}
+                        playing={playing}
+                        selectedGroupId={selectedGroupId}
+                        onSeek={setTime}
+                        onTogglePlay={() => setPlaying((value) => !value)}
+                        onSelectGroup={setSelectedGroupId}
+                        onAddKeyframe={addKeyframeAtCursor}
+                        onRemoveKeyframe={(frameId) => updateScene(scene.id, { tracks: removeKeyframe(tracks, frameId) })}
+                        onMoveKeyframe={(frameId, nextTime) => updateScene(scene.id, { tracks: moveKeyframe(tracks, frameId, nextTime) })}
+                    />
                 </div>
 
                 <aside className="flex w-full shrink-0 flex-col gap-5 overflow-y-auto border-t border-stone-200 p-5 lg:w-[320px] lg:border-l lg:border-t-0 dark:border-stone-800">
@@ -297,6 +424,39 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
                             ))}
                         </div>
                         <p className="text-[11px] leading-5 text-stone-400">{t("truman.addBlockHint")}</p>
+                    </section>
+
+                    <section className="flex flex-col gap-2">
+                        <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-400">{t("truman.cast")}</h3>
+                        {groups.length ? (
+                            <div className="flex flex-wrap gap-1.5">
+                                {groups.map((group) => (
+                                    <button
+                                        key={group.groupId}
+                                        type="button"
+                                        onClick={() => {
+                                            // 同时选中角色组和它的一个方块：组用于打关键帧，
+                                            // 方块用于右侧「选中物件」面板显示坐标。
+                                            setSelectedGroupId(group.groupId);
+                                            const member = scene.scene.blocks.find((item) => item.groupId === group.groupId && item.part === "torso") || scene.scene.blocks.find((item) => item.groupId === group.groupId);
+                                            setSelectedBlockId(member?.id || "");
+                                        }}
+                                        aria-pressed={group.groupId === selectedGroupId}
+                                        className={cn(
+                                            "cursor-pointer rounded-lg border px-2 py-1 text-xs transition",
+                                            group.groupId === selectedGroupId
+                                                ? "border-stone-400 bg-stone-200/70 font-medium dark:border-stone-500 dark:bg-white/10"
+                                                : "border-stone-200 bg-white/60 text-stone-600 hover:border-stone-300 dark:border-stone-700 dark:bg-white/5 dark:text-stone-300",
+                                        )}
+                                    >
+                                        {group.label}
+                                    </button>
+                                ))}
+                            </div>
+                        ) : (
+                            <p className="text-[11px] leading-5 text-stone-400">{t("truman.noCast")}</p>
+                        )}
+                        <p className="text-[11px] leading-5 text-stone-400">{t("truman.castHint")}</p>
                     </section>
 
                     <section className="flex flex-col gap-2">

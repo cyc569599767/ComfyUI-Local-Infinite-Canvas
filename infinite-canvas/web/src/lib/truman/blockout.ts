@@ -20,11 +20,23 @@ export type BlockTone = "clay" | "road" | "paint" | "glass" | "rail" | "lamp" | 
  */
 export type BlockLayer = 0 | 1 | 2;
 
+/**
+ * 身体部件标记：行走动画靠它摆动腿和手臂。
+ *
+ * 只有人物方块带这个字段；建筑、车、树的部件没有可动关节，
+ * 给了标记反而会让 poseCast 去摆一栋楼。
+ */
+export type BlockPart = "leg" | "arm" | "torso" | "head";
+
 export type BlockoutBlock = {
     id: string;
     /** 同 groupId 的方块作为一个可整体编辑的对象（人物、车、树由多块拼成）。 */
     groupId?: string;
     label?: string;
+    /** 人物身体部件；有它才会被行走动画驱动。 */
+    part?: BlockPart;
+    /** 同一部件的左右侧：腿/手臂按左右反相摆动。 */
+    side?: "left" | "right";
     x: number;
     y: number;
     z?: number;
