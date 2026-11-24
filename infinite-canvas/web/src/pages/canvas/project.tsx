@@ -959,6 +959,21 @@ function InfiniteCanvasPage() {
         setSearchParams(next, { replace: true });
     }, [projectLoaded, searchParams, setSearchParams]);
 
+    // 首页对话窗口提交时会带上 ?generate=<nodeId>：装载完成后自动开跑一次。
+    // 参数用完立即从地址里删掉，否则刷新页面会重复提交一次生成。
+    const autoGenerateRef = useRef<string>("");
+    useEffect(() => {
+        if (!projectLoaded) return;
+        const target = searchParams.get("generate");
+        if (!target || autoGenerateRef.current === target) return;
+        autoGenerateRef.current = target;
+        const next = new URLSearchParams(searchParams);
+        next.delete("generate");
+        setSearchParams(next, { replace: true });
+        const node = nodesRef.current.find((item) => item.id === target);
+        void generateNodeRef.current?.(target, node?.type === CanvasNodeType.Video ? "video" : node?.type === CanvasNodeType.Audio ? "audio" : "image", node?.metadata?.prompt || "");
+    }, [projectLoaded, searchParams, setSearchParams]);
+
     useEffect(() => {
         if (!projectLoaded || applyingHistoryRef.current || historyPausedRef.current) return;
         const next = createHistoryEntry();
