@@ -1,12 +1,13 @@
 /**
- * 记住最后打开的画布，供下次启动时恢复。
+ * 记住最后打开的画布。
+ *
+ * 注意：现在只用来自「返回上一张」之类的显式动作，首页启动不再自动跳进去。
+ * 桌面端启动统一停在首页 —— 「关掉重开总是回不到首页」比「少跳一次」更烦，
+ * 而且自动跳转会挡掉首页的对话入口。
  *
  * 为什么不塞进 canvas store：那个 store 用 localforage 持久化整个 projects 数组，
  * 把「上次打开的 id」混进去会让每次切换画布都触发整库重写。这里只需要一个短字符串，
  * 单独放 localStorage 更轻，也不会因为 store 结构演进被牵连。
- *
- * 恢复时机是首页挂载时：桌面端启动固定落在 /，如果这里能拿到一个仍然存在的画布，
- * 就直接进去；拿不到（首次使用、画布已被删除）就照常显示首页。
  */
 export const LAST_CANVAS_KEY = "infinite-canvas:last_canvas_id";
 
@@ -46,10 +47,11 @@ export function forgetLastCanvas() {
 }
 
 /**
- * 决定首页要不要跳转。
+ * 判断某条「上次画布」记录还能不能打开。
  *
- * 只有「记录存在且对应画布还在」才恢复。画布被删除后必须回落到首页，
- * 否则会跳到一个空路由再被重定向，闪一下反而更差。
+ * 只有记录存在且对应画布还在时才算数（画布被删除后必须回落到首页，
+ * 否则会跳到一个空路由再被重定向，闪一下反而更差）。
+ * 首页启动已经不再自动跳转，这个函数留给需要「继续上次」的显式入口。
  */
 export function resolveResumeCanvasId(lastId: string, projectIds: string[]): string {
     const id = String(lastId || "").trim();
@@ -58,11 +60,10 @@ export function resolveResumeCanvasId(lastId: string, projectIds: string[]): str
 }
 
 /**
- * 自动恢复每个会话只做一次。
+ * 本会话是否已经处理过「自动恢复」。
  *
- * 没有这个闸门的话，顶部 logo 和画布里的「主页」按钮都会被立刻弹回上次的画布，
- * 首页就再也进不去了。用 sessionStorage 而不是 localStorage：
- * 关掉软件重开（新会话）应该恢复，同一次使用里主动回首页则不该被弹走。
+ * 自动跳转已移除，但标记本身保留：它同时用来表示「用户这次已经主动进过首页」，
+ * 未来若加回可选的「启动恢复」开关，可以直接复用，不必再引入一套存储键。
  */
 const RESUMED_FLAG = "infinite-canvas:last_canvas_resumed";
 

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Image as ImageIcon, LayoutGrid, Maximize2, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
@@ -10,8 +10,6 @@ import CanvasPage from "@/pages/canvas";
 import AssetsPage from "@/pages/assets";
 import { HomeFogBackground } from "@/pages/home/home-fog-background";
 import { HomePanel } from "@/pages/home/home-panel";
-import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
-import { hasResumedThisSession, markResumedThisSession, readLastCanvas, resolveResumeCanvasId } from "@/lib/canvas/last-canvas";
 import { cn } from "@/lib/utils";
 
 type HomeSection = "home" | "canvas" | "assets";
@@ -36,29 +34,11 @@ export default function HomeShellPage() {
     const [collapsed, setCollapsed] = useState(false);
     const [scrollTop, setScrollTop] = useState(0);
     const scrollRef = useRef<HTMLDivElement>(null);
-    const projects = useCanvasStore((state) => state.projects);
-    const hydrated = useCanvasStore((state) => state.hydrated);
 
-    // 启动时恢复上次打开的画布。必须在 store 水合之后判断，否则 projects 还是空的，
-    // 会被误判成「画布已删除」而放弃恢复；每个会话只自动跳一次，否则首页入口会被永久弹走。
-    // 显式要求某个面板时（?section=canvas/assets，含旧地址 /canvas 的重定向）不自动恢复，
-    // 否则从画布里点「返回画布库」会被立刻弹回同一张画布。
-    const resumeId = useMemo(() => {
-        if (!hydrated || hasResumedThisSession() || searchParams.get("section")) return "";
-        return resolveResumeCanvasId(readLastCanvas(), projects.map((project) => project.id));
-    }, [hydrated, projects, searchParams]);
-
-    useEffect(() => {
-        // 直接落在某个面板（?section=，含旧地址 /canvas、/assets 的重定向）说明用户是想逛库，
-        // 这时把「本会话已恢复过」标记掉，之后点侧栏「首页」才不会被弹回上次的画布。
-        if (searchParams.get("section") && !hasResumedThisSession()) markResumedThisSession();
-    }, [searchParams]);
-
-    useEffect(() => {
-        if (!resumeId) return;
-        markResumedThisSession();
-        navigate(`/canvas/${resumeId}`, { replace: true });
-    }, [navigate, resumeId]);
+    // 首页就是入口，不再自动跳上次的画布。
+    // 以前桌面端启动会直接进上次那张画布，问题是「关掉再打开总是回不去首页」，
+    // 而且首页的对话入口被这层自动跳转挡住。现在统一停在首页，由用户自己点。
+    // 上次画布记录仍由画布页写入（rememberLastCanvas），只是首页不再消费它。
 
     // 侧栏切换写回 ?section=，刷新和前进后退都能落回同一面板，链接也能直接分享。
     const showSection = (next: HomeSection) => {

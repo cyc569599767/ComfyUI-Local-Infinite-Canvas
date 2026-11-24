@@ -367,29 +367,39 @@ async function runSmokeTest() {
       result.desktopMenu = await mainWindow.webContents.executeJavaScript("document.querySelector('[data-page=canvas]').textContent");
       if (result.desktopMenu !== '无界工作台') throw new Error('Desktop workbench label mismatch');
       result.navigation = await canvasContents.executeJavaScript(`(async () => {
-        const links = [...document.querySelectorAll('header nav a')];
-        // 「我的项目」已下线：它和「我的画布」指向同一批数据，只是标题不同。
-        // 这里既要确认入口消失，也要确认没有残留的死链。
-        if (links.some(link => link.getAttribute('href') === '/projects')) {
-          throw new Error('My Projects entry should be removed from the nav');
-        }
-        const canvas = links.findIndex(link => link.getAttribute('href') === '/canvas');
-        if (canvas !== 0) throw new Error('My Canvases should be the first nav entry');
-        links[canvas].click();
+        // 启动必须停在首页：首页自带「首页 / 我的画布 / 我的资产」侧栏，
+        // 不再自动跳进上次的画布，也不再复用顶部导航。
         const deadline = Date.now() + 10000;
-        while (document.querySelector('main h1')?.textContent !== '无限画布') {
+        while (!document.querySelector('aside nav button')) {
+          if (Date.now() > deadline) throw new Error('Home sidebar did not render');
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        if (location.pathname !== '/') throw new Error('Desktop did not start on the home page: ' + location.pathname);
+        const items = [...document.querySelectorAll('aside nav button')].map(button => button.textContent.trim());
+        if (JSON.stringify(items) !== JSON.stringify(['首页', '我的画布', '我的资产'])) {
+          throw new Error('Home sidebar entries mismatch: ' + JSON.stringify(items));
+        }
+        // 顶栏在首页隐藏，不应再出现「我的项目」这类死链。
+        if ([...document.querySelectorAll('a[href="/projects"]')].length) throw new Error('My Projects link should not exist');
+        const canvasEntry = [...document.querySelectorAll('aside nav button')].find(button => button.textContent.trim() === '我的画布');
+        canvasEntry.click();
+        while (document.querySelector('main h1')?.textContent !== '我的画布') {
           if (Date.now() > deadline) throw new Error('Canvas menu did not open its library');
           await new Promise(resolve => setTimeout(resolve, 50));
         }
-        return { order: links.map(link => link.textContent.trim()), path: location.pathname,
-          active: document.querySelector('header nav a[aria-current=page]')?.getAttribute('href') };
+        return { order: items, path: location.pathname, search: location.search,
+          active: canvasEntry.getAttribute('aria-current') };
       })()`);
-      if (result.navigation.path !== '/canvas' || result.navigation.active !== '/canvas') throw new Error('Canvas route/active state mismatch');
+      if (result.navigation.path !== '/' || result.navigation.search !== '?section=canvas' || result.navigation.active !== 'page') {
+        throw new Error(`Canvas route/active state mismatch: ${JSON.stringify(result.navigation)}`);
+      }
+      // 旧地址 /canvas 保留为别名，应重定向到首页的画布面板而不是 404。
       await canvasContents.loadURL(`${manager.state.services.canvas.url}/canvas`);
       await canvasContents.executeJavaScript(`(async () => {
         const deadline = Date.now() + 10000;
-        while (document.querySelector('main h1')?.textContent !== '无限画布') {
-          if (Date.now() > deadline) throw new Error('Canvas deep-link reload failed');
+        while (!(location.pathname === '/' && new URLSearchParams(location.search).get('section') === 'canvas'
+          && document.querySelector('main h1')?.textContent === '我的画布')) {
+          if (Date.now() > deadline) throw new Error('Canvas deep-link reload failed: ' + location.href);
           await new Promise(resolve => setTimeout(resolve, 50));
         }
       })()`);
@@ -427,13 +437,14 @@ async function runSmokeTest() {
           }
         } finally { database.close(); }
       })()`);
-      await canvasContents.loadURL(`${manager.state.services.canvas.url}/projects`);
+      // 画布库现在是首页的一个面板（曾用 /projects、/canvas 两个地址，都已合并）。
+      await canvasContents.loadURL(`${manager.state.services.canvas.url}/?section=canvas`);
       const projectPath = result.project.path;
       await canvasContents.executeJavaScript(`(async () => {
         const deadline = Date.now() + 10000;
         let title;
         while (!(title = document.querySelector('main article button h2'))) {
-          if (Date.now() > deadline) throw new Error('Projects library did not show the saved canvas');
+          if (Date.now() > deadline) throw new Error('Canvas library did not show the saved canvas');
           await new Promise(resolve => setTimeout(resolve, 50));
         }
         title.closest('button').click();
@@ -441,7 +452,7 @@ async function runSmokeTest() {
           if (Date.now() > deadline) throw new Error('Opening project from library failed');
           await new Promise(resolve => setTimeout(resolve, 50));
         }
-        if (location.pathname !== ${JSON.stringify(projectPath)}) throw new Error('Projects opened a different canvas');
+        if (location.pathname !== ${JSON.stringify(projectPath)}) throw new Error('Canvas library opened a different canvas');
         window.__desktopTestMarker = 'preserved';
       })()`);
       result.navigation.projectOpen = true;
