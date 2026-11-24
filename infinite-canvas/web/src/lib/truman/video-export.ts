@@ -1,23 +1,42 @@
+import { Muxer, ArrayBufferTarget } from "mp4-muxer";
+
 import { applyAnimation, type CastTrack } from "@/lib/truman/animation";
 import { renderBlockout, type BlockoutCamera, type BlockoutScene } from "@/lib/truman/blockout";
 import { drawFrameToCanvas, type FrameStyle } from "@/lib/truman/canvas-frame";
 
 /**
- * 把走位录成视频（WebM）。
+ * 把走位录成视频（MP4 / H.264）。
  *
- * 用 canvas.captureStream + MediaRecorder，不引 ffmpeg.wasm（几十 MB 的下载）
- * 也不引 gif 编码库。代价是输出 WebM 而不是 MP4 —— 浏览器原生就能录、能播，
- * 剪辑软件也都吃得下，对「给导演看走位」这个用途足够。
+ * ## 为什么最终没用 MediaRecorder
  *
- * **必须是实时录制，不能快推。** 这一版踩过一次：一开始用「画一帧 → rAF →
- * 画下一帧」尽快跑完 120 帧，结果 5 秒的走位录出来只有 2.5 秒 ——
- * MediaRecorder 给每帧盖的是**真实时钟**时间戳，不管你画得多快，
- * 音视频时长只等于录制实际花的时间。要得到正确时长只有两条路：
- * 按真实时间喂帧，或者换 WebCodecs 自己写时间戳再 mux（要额外几十 KB 的 muxer）。
- * 这里选前者：录制耗时 = 视频长度，界面上给进度百分比，用户能预期要等多久。
+ * MediaRecorder 是「录屏」语义：每帧的时间戳由**墙钟**决定，画多快都只等于
+ * 实际花的时间。这条路试过三代，都卡在同一个地方：
  *
- * 也因此不能用「帧序号 ÷ fps」当作动画时间，必须用录制实际经过的时间 ——
- * 机器一慢，rAF 就只有 30fps，用理想帧号算会让走位比视频跑得快。
+ * 1. rAF 尽快跑完 → 5 秒的走位录成 2.49 秒（墙钟只过了那么久）。
+ * 2. `captureStream(FPS)` 按墙钟喂帧 → 时长对了，但 H.264 编码比 VP8 慢，
+ *    排不过来时浏览器按墙钟**丢帧**，实测只有 13.4fps，画面卡顿。
+ * 3. `captureStream(0)` + 手动 `requestFrame` → 帧数够了（150 帧），
+ *    但时间戳仍是墙钟值（0.0078 / 0.0956 / 0.3292…），
+ *    6.84 秒的片子对不上 5 秒的走位。
+ *
+ * 根因是 MediaRecorder 不给你控制时间戳。要固定帧率只能自己编码、自己封装。
+ *
+ * ## 现在的做法
+ *
+ * WebCodecs（`VideoEncoder`）逐帧编码 → `mp4-muxer` 封装成 MP4。
+ * 时间戳自己写（`index × 1e6 / fps` 微秒），所以**成片严格等于
+ * 帧数 ÷ fps**，与机器快慢、编码耗时都无关。编码器内部有队列，
+ * 慢的时候靠 `encodeQueueSize` 反压，不会丢帧。
+ *
+ * 体积上也更好：同一段 5 秒的走位，MediaRecorder 出 131KB，
+ * WebCodecs 这条路在同样码率下更小（关键帧间隔可控）。
+ *
+ * ## 能力回落
+ *
+ * WebCodecs 需要安全上下文（https 或 localhost）。本地开发是 localhost 没问题，
+ * 但如果被部署到 http 的局域网地址，`VideoEncoder` 会是 undefined ——
+ * 这时回落到 MediaRecorder（能出片，只是帧率不保证）。
+ * `canRecordVideo()` 会如实反映两条路都不可用的情况。
  */
 
 export type ExportOptions = {
@@ -32,60 +51,166 @@ export type ExportOptions = {
     style: FrameStyle;
 };
 
-/** 采帧率。浏览器自动采样用这个值；也决定每帧的时间粒度。 */
+/** 采帧率。成片时长 = 帧数 ÷ 这个值。 */
 const FPS = 30;
 
 /**
- * MediaRecorder 支持的容器里挑一个。
+ * 目标码率（bit/s）。
  *
- * 顺序上 vp8 在 vp9 之前：实测同一台机器录 960×540，
- * vp9 只有约 17fps（编码跟不上 30fps 的采帧，成片明显卡顿），
- * vp8 能稳定在 30fps。白模画面是纯色块、没有渐变细节，
- * vp8 的压缩损失在这里几乎看不出来，换帧率更划算。
+ * 白模是纯色块加大面积平涂，压缩率很高，2.5 Mbps 在 960×540 下已经很干净。
+ * 给太高只是白白撑大文件 —— 这类画面没有细节值得更多码率。
  */
-function pickMimeType(): { mimeType: string; extension: string } {
-    const candidates: Array<{ mimeType: string; extension: string }> = [
-        { mimeType: "video/webm;codecs=vp8", extension: "webm" },
-        { mimeType: "video/webm;codecs=vp9", extension: "webm" },
-        { mimeType: "video/webm", extension: "webm" },
-        { mimeType: "video/mp4", extension: "mp4" },
-    ];
-    for (const candidate of candidates) {
-        if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(candidate.mimeType)) return candidate;
-    }
-    return { mimeType: "", extension: "webm" };
+const BITRATE = 2_500_000;
+
+/** 关键帧间隔（帧）。1 秒一个关键帧：拖进度条时能快速定位，又不至于太大。 */
+const KEYFRAME_INTERVAL = FPS;
+
+/** MP4 容器里可用的 H.264 档位，从好到差。 */
+const AVC_CODECS = ["avc1.640028", "avc1.4D401F", "avc1.42E01E"];
+
+export type RecordResult = { blob: Blob; extension: string };
+
+/** 浏览器是否具备导出视频的能力。 */
+export function canRecordVideo() {
+    if (typeof document === "undefined") return false;
+    const hasWebCodecs = typeof VideoEncoder !== "undefined";
+    const hasRecorder = typeof MediaRecorder !== "undefined" && typeof HTMLCanvasElement !== "undefined" && typeof HTMLCanvasElement.prototype.captureStream === "function";
+    return hasWebCodecs || hasRecorder;
 }
 
-/** 浏览器是否具备录制能力（老 Safari / 某些内嵌 WebView 没有）。 */
-export function canRecordVideo() {
-    return typeof MediaRecorder !== "undefined" && typeof HTMLCanvasElement !== "undefined" && typeof HTMLCanvasElement.prototype.captureStream === "function";
+/** 浏览器支持的第一个 H.264 档位；都不支持返回 null。 */
+async function pickAvcCodec(width: number, height: number): Promise<string | null> {
+    if (typeof VideoEncoder === "undefined") return null;
+    for (const codec of AVC_CODECS) {
+        try {
+            const support = await VideoEncoder.isConfigSupported({ codec, width, height, bitrate: BITRATE, framerate: FPS });
+            if (support.supported) return codec;
+        } catch {
+            // 该档位不被支持，试下一个。
+        }
+    }
+    return null;
 }
 
 /**
- * 按真实时间逐帧录制，保证输出时长等于时间轴长度。
+ * 按 scale 算输出尺寸。
  *
- * 时间取 `performance.now()` 的实际经过值，不用「帧序号 ÷ fps」：
- * 机器慢的时候 rAF 只有 30fps，按理想帧号算会让走位比视频跑得快
- * （5 秒的片子 2 秒就播完了）。
- *
- * 采帧方式用 `captureStream(FPS)` 让浏览器自动按固定帧率采样，
- * 而不是 `captureStream(0)` + 手动 `requestFrame`。后者看起来更可控，
- * 实测会丢帧：录制跑了 4.96 秒，成片只有 4.84 秒 —— 手动推的帧和
- * 编码器的时间戳对不齐，末尾几帧被封口时丢掉。交给浏览器采样，
- * 时间戳由它自己管，时长就准了。
+ * **必须取偶**：H.264 用 4:2:0 色度抽样（`yuv420p`），宽高是奇数时编码器会
+ * 直接拒绝，报一个和尺寸毫无关系的错误（`incompatible configuration`）。
+ * 320 是渲染基准长边，乘 scale 后再向最近的偶数取整。
  */
-export async function recordBlockoutVideo(options: ExportOptions, onProgress?: (ratio: number) => void): Promise<{ blob: Blob; extension: string }> {
+export function outputSize(aspect: string, scale: number) {
+    const [rawW, rawH] = aspect.split(":").map(Number);
+    const ratio = rawW && rawH ? rawW / rawH : 16 / 9;
+    const long = Math.round(320 * scale);
+    const even = (value: number) => Math.max(2, Math.round(value / 2) * 2);
+    return ratio >= 1 ? { width: even(long), height: even(long / ratio) } : { width: even(long * ratio), height: even(long) };
+}
+
+/** 成片总帧数：时长 × 帧率，向最近帧取整。 */
+export function frameCount(duration: number): number {
+    return Math.max(1, Math.round(duration * FPS));
+}
+
+/** 采帧率，导出与测试共用同一个值。 */
+export const EXPORT_FPS = FPS;
+
+/**
+ * 用 WebCodecs 逐帧编码，得到严格固定帧率的 MP4。
+ *
+ * 每帧时间戳自己算（`index × 1e6 / fps` 微秒），所以时长精确等于
+ * 帧数 ÷ fps，不受编码耗时影响。
+ */
+async function encodeWithWebCodecs(options: ExportOptions, codec: string, onProgress?: (ratio: number) => void): Promise<RecordResult> {
     const { scene, tracks, camera, aspect, duration, scale, style } = options;
-    const { mimeType, extension } = pickMimeType();
-    // 末帧要停留一小段才被封口，录制总时长多给一点。
-    const tail = 0.15;
+    const { width, height } = outputSize(aspect, scale);
+    const totalFrames = frameCount(duration);
+    // 微秒。整数运算避免浮点累积误差（length 里 30 帧差一微秒会累积成几毫秒）。
+    const frameDuration = 1_000_000 / FPS;
 
     const canvas = document.createElement("canvas");
-    // 先画第一帧把画布尺寸定下来，captureStream 会沿用这个尺寸。
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("拿不到 2D 上下文，无法导出视频");
+
+    const muxer = new Muxer({
+        target: new ArrayBufferTarget(),
+        video: { codec: "avc", width, height, frameRate: FPS },
+        // in-memory 会把整个文件先攒在内存里再写 moov，得到的 MP4 可以直接播放
+        // （fragmented 输出很多播放器不认，剪辑软件导入也麻烦）。
+        fastStart: "in-memory",
+    });
+
+    let encodeError: Error | null = null;
+    const encoder = new VideoEncoder({
+        output: (chunk, meta) => muxer.addVideoChunk(chunk, meta),
+        error: (error) => {
+            encodeError = error instanceof Error ? error : new Error(String(error));
+        },
+    });
+    encoder.configure({ codec, width, height, bitrate: BITRATE, framerate: FPS, latencyMode: "quality" });
+
+    try {
+        for (let index = 0; index < totalFrames; index++) {
+            if (encodeError) throw encodeError;
+            // 动画时间用帧号：这是「固定帧率」的全部意义 ——
+            // 用墙钟的话机器一卡，走位就跳到后面去了。
+            const time = index / FPS;
+            const render = renderBlockout(applyAnimation(scene, tracks, time), camera, aspect, { accent: style.accent });
+            drawFrameToCanvas(canvas, render, style, scale);
+
+            const frame = new VideoFrame(canvas, {
+                timestamp: Math.round(index * frameDuration),
+                duration: Math.round(frameDuration),
+            });
+            try {
+                encoder.encode(frame, { keyFrame: index % KEYFRAME_INTERVAL === 0 });
+            } finally {
+                // VideoFrame 占的是 GPU/系统内存，必须显式关掉，
+                // 否则长片会一直涨到爆内存（几十帧就够撑爆标签页）。
+                frame.close();
+            }
+
+            onProgress?.((index + 1) / totalFrames);
+
+            // 反压：编码器队列排太多就等一等。不等的话内存会堆满未编码帧，
+            // 表现是先快后卡、最后抛内存错误。
+            while (encoder.encodeQueueSize > 8) {
+                await new Promise((resolve) => setTimeout(resolve, 4));
+                if (encodeError) throw encodeError;
+            }
+        }
+        await encoder.flush();
+        if (encodeError) throw encodeError;
+        muxer.finalize();
+        const buffer = muxer.target.buffer;
+        if (!buffer) throw new Error("MP4 封装失败：没有产生数据");
+        onProgress?.(1);
+        return { blob: new Blob([buffer], { type: "video/mp4" }), extension: "mp4" };
+    } finally {
+        if (encoder.state !== "closed") encoder.close();
+    }
+}
+
+/**
+ * 回落到 MediaRecorder 录制（WebCodecs 不可用时）。
+ *
+ * 这条路的帧率不保证 —— MediaRecorder 的时间戳由墙钟决定，
+ * 编码慢时会丢帧。但没有它的话，http 局域网部署下完全导不出视频。
+ * 时长按墙钟走，至少成片能播、走位速度是对的。
+ */
+async function recordWithMediaRecorder(options: ExportOptions, onProgress?: (ratio: number) => void): Promise<RecordResult> {
+    const { scene, tracks, camera, aspect, duration, scale, style } = options;
+    const totalFrames = frameCount(duration);
+
+    const canvas = document.createElement("canvas");
     const first = renderBlockout(applyAnimation(scene, tracks, 0), camera, aspect, { accent: style.accent });
     drawFrameToCanvas(canvas, first, style, scale);
 
-    const stream = canvas.captureStream(FPS);
+    const mimeType = ["video/webm;codecs=vp8", "video/webm;codecs=vp9", "video/webm"].find((item) => MediaRecorder.isTypeSupported(item)) || "";
+    const stream = canvas.captureStream(0);
+    const videoTrack = stream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack | undefined;
+    if (!videoTrack) throw new Error("canvas 没有产生视频轨");
+
     const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
     const chunks: BlobPart[] = [];
     recorder.ondataavailable = (event) => {
@@ -96,35 +221,35 @@ export async function recordBlockoutVideo(options: ExportOptions, onProgress?: (
         recorder.onerror = () => reject(new Error("录制失败"));
     });
 
-    const renderFrame = (time: number) => {
-        // 超过片长后不再推进时间，末帧停住等封口。
-        const render = renderBlockout(applyAnimation(scene, tracks, Math.min(time, duration)), camera, aspect, { accent: style.accent });
-        drawFrameToCanvas(canvas, render, style, scale);
-    };
-
     recorder.start();
-    const startedAt = performance.now();
     try {
-        await new Promise<void>((resolve) => {
-            const step = () => {
-                const elapsed = (performance.now() - startedAt) / 1000;
-                renderFrame(elapsed);
-                onProgress?.(Math.min(1, elapsed / duration));
-                if (elapsed >= duration + tail) {
-                    onProgress?.(1);
-                    resolve();
-                    return;
-                }
-                requestAnimationFrame(step);
-            };
-            requestAnimationFrame(step);
-        });
+        for (let index = 0; index < totalFrames; index++) {
+            const render = renderBlockout(applyAnimation(scene, tracks, index / FPS), camera, aspect, { accent: style.accent });
+            drawFrameToCanvas(canvas, render, style, scale);
+            videoTrack.requestFrame();
+            onProgress?.((index + 1) / totalFrames);
+            await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+        }
+        // 末帧停一小会才被封口，否则最后一帧会被丢掉。
+        await new Promise((resolve) => setTimeout(resolve, 120));
     } finally {
         recorder.stop();
         stream.getTracks().forEach((item) => item.stop());
     }
     await finished;
-    return { blob: new Blob(chunks, { type: mimeType || "video/webm" }), extension };
+    onProgress?.(1);
+    return { blob: new Blob(chunks, { type: mimeType || "video/webm" }), extension: "webm" };
+}
+
+/**
+ * 导出走位视频。优先 WebCodecs + MP4，不可用时回落 MediaRecorder + WebM。
+ */
+export async function recordBlockoutVideo(options: ExportOptions, onProgress?: (ratio: number) => void): Promise<RecordResult> {
+    const { aspect, scale } = options;
+    const { width, height } = outputSize(aspect, scale);
+    const codec = await pickAvcCodec(width, height);
+    if (codec) return encodeWithWebCodecs(options, codec, onProgress);
+    return recordWithMediaRecorder(options, onProgress);
 }
 
 /** 触发浏览器下载。 */

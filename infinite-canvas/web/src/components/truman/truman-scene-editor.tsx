@@ -1,5 +1,5 @@
 import { ArrowLeft, Camera, Clapperboard, Download, Plus, Redo2, RotateCcw, RotateCw, Trash2, Undo2 } from "lucide-react";
-import { Button, Input, Select, Slider, Tooltip } from "antd";
+import { App, Button, Input, Select, Slider, Tooltip } from "antd";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -46,6 +46,9 @@ const PRIMITIVE_LABEL_KEYS: Record<BlockoutPrimitive, string> = {
  */
 export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack: () => void }) {
     const { t } = useTranslation();
+    // 用 App.useApp 取 message 而不是 antd 的静态 message：
+    // 静态版脱离 ConfigProvider，在暗色主题下会是白底黑字，很跳。
+    const { message } = App.useApp();
     const theme = useThemeStore((state) => state.theme);
     const accent = theme === "dark" ? "#a5b4fc" : "#4f46e5";
     const scenes = useTrumanStore((state) => state.scenes);
@@ -358,6 +361,12 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
                 (ratio) => setVideoProgress(ratio),
             );
             downloadBlob(blob, `${scene.title}-${camera.name}.${extension}`);
+        } catch (error) {
+            // 必须在界面上说出来。编码器可能因为分辨率、GPU 内存、
+            // 不支持的档位而拒绝配置，失败是静默的（只在控制台留一行）——
+            // 用户看到的只是进度条消失、没有文件，会以为按钮坏了。
+            console.error("[truman] 导出视频失败", error);
+            message.error(t("truman.exportVideoFailed", { reason: error instanceof Error ? error.message : String(error) }));
         } finally {
             setVideoProgress(null);
         }
@@ -700,6 +709,9 @@ function CameraSlider({ label, value, min, max, step, onChange, hint }: { label:
 /** 场景卡片：缩略图用第一台机位渲染，标题下面标方块/机位数量。 */
 export function TrumanSceneCard({ scene, onOpen, onDelete, onDuplicate }: { scene: TrumanScene; onOpen: () => void; onDelete: () => void; onDuplicate: () => void }) {
     const { t } = useTranslation();
+    // 用 App.useApp 取 message 而不是 antd 的静态 message：
+    // 静态版脱离 ConfigProvider，在暗色主题下会是白底黑字，很跳。
+    const { message } = App.useApp();
     const theme = useThemeStore((state) => state.theme);
     const accent = theme === "dark" ? "#a5b4fc" : "#4f46e5";
     const camera = scene.scene.cameras.find((item) => item.id === scene.activeCameraId) || scene.scene.cameras[0];
