@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 
 import type { BlockoutBlock, BlockoutScene } from "@/lib/truman/blockout";
+import { castBodies, resolveCastOverlaps } from "@/lib/truman/avoidance";
 import { faceGroup, groupAnchorOf, groupFacingOf, translateGroupOf, type CastFacing } from "@/lib/truman/cast-geometry";
 
 /**
@@ -160,6 +161,25 @@ export function castAnchor(scene: BlockoutScene, groupId: string): { x: number; 
     return groupAnchorOf(scene.blocks, groupId);
 }
 
+/**
+ * 某一时刻「关键帧说角色该在哪」，不含互相避让的修正。
+ *
+ * 打帧时必须用这个而不是看画面。画面上的位置是**避让之后**的结果 ——
+ * 两人在交叉点附近时可能被推开 5 个单位，若把这个偏移记进关键帧，
+ * 下一帧的避让又在偏移后的位置上再算一遍，误差会一帧帧累积，
+ * 表现为「角色走着走着自己往旁边漂」。
+ *
+ * 打帧的语义始终是「我要它在这个时刻待在这里」，而避让是渲染期的表现，
+ * 不该被反向写回数据。
+ */
+export function trackAnchorAt(tracks: CastTrack[], groupId: string, time: number): { x: number; y: number } | null {
+    const track = tracks.find((item) => item.groupId === groupId);
+    if (!track) return null;
+    const frames = sortKeyframes(track.keyframes);
+    if (!frames.length) return null;
+    return sampleTrackAt(frames, time);
+}
+
 /** 角色组当前朝向；渲染端与编辑器都用它判断「要不要转向」。 */
 export function castFacingOf(scene: BlockoutScene, groupId: string): CastFacing {
     return groupFacingOf(scene.blocks, groupId);
@@ -282,6 +302,18 @@ export function applyAnimation(scene: BlockoutScene, tracks: CastTrack[], time: 
         targets.set(sample.groupId, { x: sample.x, y: sample.y, vx: sample.vx, vy: sample.vy, traveled: sample.traveled });
     }
     if (!targets.size) return scene;
+
+    // 互相避让必须在**转向之后**算：AABB 的宽深随朝向互换，
+    // 用转向前后的尺寸判重叠，会让侧身擦过的两个人被误判成撞上。
+    const bodies = castBodies(blocks, [...targets.keys()]);
+    const resolved = resolveCastOverlaps(samples, bodies);
+    for (const sample of resolved) {
+        const target = targets.get(sample.groupId);
+        if (target) {
+            target.x = sample.x;
+            target.y = sample.y;
+        }
+    }
 
     // 转向之后锚点可能变了（包围盒宽深互换），必须重新取一次当前锚点。
     const anchors = new Map<string, { x: number; y: number }>();

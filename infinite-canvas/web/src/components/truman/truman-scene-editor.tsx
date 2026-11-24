@@ -9,7 +9,7 @@ import { CastTimeline } from "@/components/truman/cast-timeline";
 import { useTrumanHistory, type TrumanSnapshot } from "@/components/truman/use-truman-history";
 import { useTrumanStore, type TrumanScene } from "@/stores/use-truman-store";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { applyAnimation, castAnchor, castFacingOf, castGroups, moveKeyframe, movedCastGroups, removeKeyframe, removeKeyframesAt, seedTracks, setKeyframeEase, timelineDuration, upsertKeyframe, upsertKeyframes } from "@/lib/truman/animation";
+import { applyAnimation, castAnchor, castFacingOf, castGroups, moveKeyframe, movedCastGroups, removeKeyframe, removeKeyframesAt, seedTracks, setKeyframeEase, timelineDuration, trackAnchorAt, upsertKeyframe, upsertKeyframes } from "@/lib/truman/animation";
 import { PRIMITIVES, addCamera, addPrimitive, buildSceneFromPrompt, faceCastGroup, moveCastGroup, removeBlock, removeCamera, rotateObject, scaleObject, type BlockoutPrimitive } from "@/lib/truman/scene-builder";
 import { selectedBounds } from "@/lib/truman/pick";
 import type { CastFacing } from "@/lib/truman/cast-geometry";
@@ -233,12 +233,16 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
         // 一次把所有选中角色都记下来：群戏里漏掉一个，它就会在别人停住时继续走。
         const entries = activeCastIds()
             .map((groupId) => {
-                const anchor = castAnchor(shown, groupId);
+                // 有轨道时用「轨道在此时刻的位置」，而不是画面上的位置 ——
+                // 画面上是避让之后的结果，两人挨得近时可能被推开几个单位，
+                // 把这个偏移记进关键帧会让误差一帧帧累积（角色自己往旁边漂）。
+                // 首次打帧（还没有轨道）时没有轨道可查，只能取画面位置。
+                const fromTrack = trackAnchorAt(tracks, groupId, time);
+                const anchor = fromTrack || castAnchor(shown, groupId);
                 return anchor ? { groupId, anchor, label: castLabel(groupId), facing: castFacingOf(shown, groupId) } : null;
             })
             .filter((entry): entry is { groupId: string; anchor: { x: number; y: number }; label: string; facing: CastFacing } => Boolean(entry));
         if (!entries.length) return;
-        // 记的是「画面当前显示的位置与朝向」，所以取采样后的值，而不是基准场景的。
         updateScene(scene.id, { tracks: upsertKeyframes(tracks.length ? tracks : seedTracks(scene.scene, []), time, entries) });
     };
 
@@ -272,9 +276,16 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
         };
         updateScene(scene.id, { scene: withoutCast(next) });
         let nextTracks = tracks.length ? tracks : seedTracks(scene.scene, []);
+        const shown = animatedScene || scene.scene;
         for (const groupId of movedGroups) {
-            const anchor = castAnchor(next, groupId);
-            if (!anchor) continue;
+            const dragged = castAnchor(next, groupId);
+            if (!dragged) continue;
+            // 拖动量 = 拖完的位置 − 拖动前画面上的位置。把它叠到「轨道位置」上，
+            // 而不是直接把拖完的画面位置写进关键帧 —— 画面位置里含避让偏移，
+            // 直接写会把偏移固化进数据，之后每帧再算一次避让，误差就累积了。
+            const before = castAnchor(shown, groupId);
+            const onTrack = trackAnchorAt(nextTracks, groupId, time);
+            const anchor = before && onTrack ? { x: onTrack.x + (dragged.x - before.x), y: onTrack.y + (dragged.y - before.y) } : dragged;
             nextTracks = upsertKeyframe(nextTracks, groupId, time, anchor, { label: castLabel(groupId), facing: castFacingOf(next, groupId) });
         }
         updateScene(scene.id, { tracks: nextTracks });
