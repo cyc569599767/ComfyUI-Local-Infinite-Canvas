@@ -86,3 +86,66 @@ export function faceGroup(blocks: BlockoutBlock[], groupId: string, facing: Cast
 export function translateGroupOf(blocks: BlockoutBlock[], groupId: string, dx: number, dy: number): BlockoutBlock[] {
     return blocks.map((item) => (item.groupId === groupId ? { ...item, x: item.x + dx, y: item.y + dy } : item));
 }
+
+/**
+ * 把一个方块缩放到指定倍数，围绕给定的锚点。
+ *
+ * 锚点是**整组包围盒中心**（见 `scaleGroup`），不是这一块自己的中心。
+ * 这点差别对单块物件看不出来，对多块物件（建筑 + 屋顶）却是错位：
+ * 每块各自绕自己中心缩时，两块尺寸不同、缩放后中心位移也不同，
+ * 于是屋顶会跟主体错开（实测整组中心漂了 0.9 单位）。
+ *
+ * z 与 h 单独处理：z 起点不动，所以缩小时物件不会陷进地里、
+ * 放大时也不会往天上飘。
+ */
+export function scaleBlockAround(block: BlockoutBlock, factor: number, anchor: { x: number; y: number }): BlockoutBlock {
+    const next = Math.max(0.1, factor);
+    const centerX = block.x + block.w / 2;
+    const centerY = block.y + block.d / 2;
+    const w = block.w * next;
+    const d = block.d * next;
+    return {
+        ...block,
+        // 相对锚点整体缩放：中心到锚点的距离也按倍数缩放。
+        x: anchor.x + (centerX - anchor.x) * next - w / 2,
+        y: anchor.y + (centerY - anchor.y) * next - d / 2,
+        w,
+        d,
+        h: block.h * next,
+    };
+}
+
+/** 缩放单块（绕自身中心），散块与测试用。 */
+export function scaleBlock(block: BlockoutBlock, factor: number): BlockoutBlock {
+    return scaleBlockAround(block, factor, { x: block.x + block.w / 2, y: block.y + block.d / 2 });
+}
+
+/**
+ * 缩放一组方块：绕**整组**包围盒中心等比缩放。
+ *
+ * 组内每块都按同一倍数缩、并且相对整组中心按比例移动，
+ * 所以整组形状不变、中心不动 —— 这才是「把这个物件整体放大」。
+ */
+export function scaleGroup(blocks: BlockoutBlock[], groupId: string, factor: number): BlockoutBlock[] {
+    const bounds = groupBoundsOf(blocks, groupId);
+    if (!bounds) return blocks;
+    const anchor = { x: bounds.centerX, y: bounds.centerY };
+    return blocks.map((item) => (item.groupId === groupId ? scaleBlockAround(item, factor, anchor) : item));
+}
+
+/**
+ * 反推一个方块当前的缩放倍数。
+ *
+ * 白模里没有「原始尺寸」可参照（用户可能加过、缩过、又拖过），
+ * 所以缩放用「相对当前尺寸的增量」而不是绝对值：界面上的滑块给的是
+ * 本次倍数，这里只是为了显示「现在大约多大」给个参考值。
+ */
+export function groupScaleOf(blocks: BlockoutBlock[], groupId: string, baseSize: { w: number; d: number; h: number }): number {
+    const members = blocks.filter((item) => item.groupId === groupId);
+    if (!members.length) return 1;
+    // 用最大那块当代表：多块物件（建筑 + 屋顶）里小块比例不一致，最大值最稳。
+    const largest = members.reduce((best, item) => (item.w * item.d * item.h > best.w * best.d * best.h ? item : best), members[0]!);
+    const ratios = [largest.w / baseSize.w, largest.d / baseSize.d, largest.h / baseSize.h].filter((value) => Number.isFinite(value) && value > 0);
+    if (!ratios.length) return 1;
+    return ratios.reduce((sum, value) => sum + value, 0) / ratios.length;
+}

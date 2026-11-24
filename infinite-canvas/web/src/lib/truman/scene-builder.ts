@@ -1,7 +1,7 @@
 import { nanoid } from "nanoid";
 
 import type { BlockoutBlock, BlockoutCamera, BlockoutScene } from "@/lib/truman/blockout";
-import { faceGroup, groupAnchorOf, groupBoundsOf, groupFacingOf, translateGroupOf } from "@/lib/truman/cast-geometry";
+import { faceGroup, groupAnchorOf, groupBoundsOf, groupFacingOf, rotateGroup90, scaleBlock, scaleGroup, translateGroupOf } from "@/lib/truman/cast-geometry";
 
 /**
  * 「一句话搭白模」的场景生成器。
@@ -366,6 +366,59 @@ export function addCamera(scene: BlockoutScene, from?: BlockoutCamera): Blockout
 export function removeCamera(scene: BlockoutScene, cameraId: string): BlockoutScene {
     if (scene.cameras.length <= 1) return scene;
     return { ...scene, cameras: scene.cameras.filter((item) => item.id !== cameraId) };
+}
+
+/**
+ * 缩放一个物件（按 groupId 整组缩放；没有 groupId 的散块按 id）。
+ *
+ * 用**增量倍数**而不是绝对尺寸：白模里没有「原始尺寸」可参照 ——
+ * 用户可能已经缩过两次，再给一个「缩放 1.0 倍」的绝对滑块会让人困惑
+ * 到底相对什么。界面上的按钮给 +10% / -10%，累积出来的就是当前大小。
+ *
+ * 以底面中心为锚点（见 cast-geometry 的 scaleBlock）：从上往下缩时
+ * 建筑不会往上飘，从下往上缩时也不会陷进地里。
+ */
+export function scaleObject(scene: BlockoutScene, target: BlockoutBlock | string, factor: number): BlockoutScene {
+    const ref = typeof target === "string" ? scene.blocks.find((item) => item.id === target) : target;
+    if (!ref) return scene;
+    const { groupId } = ref;
+    // 有组就整组绕「整组中心」缩放（不是逐块绕自己中心，见 scaleGroup 注释）；
+    // 没组就只缩这一块，锚点用它的自身中心。
+    if (groupId) return { ...scene, blocks: scaleGroup(scene.blocks, groupId, factor) };
+    return { ...scene, blocks: scene.blocks.map((item) => (item.id === ref.id ? scaleBlock(item, factor) : item)) };
+}
+
+/**
+ * 旋转一个物件 90°（按 groupId 整组旋转）。
+ *
+ * 只能 90° 是因为渲染器只吃轴对齐盒子（AABB）：任意角度得换成
+ * three.js 那条路，镜头条 7 个缩略图会变成 7 个 WebGL 上下文。
+ * 90° 已经覆盖白模里绝大多数需求（让墙换个方向、让车横过来）。
+ *
+ * 与「人物转向」共用同一份绕中心旋转——差别只在调用点：
+ * 人物转向要考虑「朝向」这个概念，物件不需要。
+ */
+export function rotateObject(scene: BlockoutScene, target: BlockoutBlock | string): BlockoutScene {
+    const ref = typeof target === "string" ? scene.blocks.find((item) => item.id === target) : target;
+    if (!ref) return scene;
+    const { groupId } = ref;
+    if (groupId) {
+        const next = rotateGroup90(scene.blocks, groupId);
+        return next === scene.blocks ? scene : { ...scene, blocks: next };
+    }
+    // 单块（墙、体块、路面）：绕自身中心转 90°，宽深互换。
+    const centerX = ref.x + ref.w / 2;
+    const centerY = ref.y + ref.d / 2;
+    return {
+        ...scene,
+        blocks: scene.blocks.map((item) => {
+            if (item.id !== ref.id) return item;
+            const w = item.d;
+            const d = item.w;
+            // 保持中心不动，避免「转一下就挪了半个身位」。
+            return { ...item, x: centerX - w / 2, y: centerY - d / 2, w, d };
+        }),
+    };
 }
 
 /** 人物走位：把角色整体平移一段（用于「角色从 A 走到 B」）。

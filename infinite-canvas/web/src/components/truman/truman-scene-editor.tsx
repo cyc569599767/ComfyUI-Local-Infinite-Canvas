@@ -1,4 +1,4 @@
-import { ArrowLeft, Camera, Clapperboard, Download, Plus, Redo2, RotateCcw, Trash2, Undo2 } from "lucide-react";
+import { ArrowLeft, Camera, Clapperboard, Download, Plus, Redo2, RotateCcw, RotateCw, Trash2, Undo2 } from "lucide-react";
 import { Button, Input, Select, Slider, Tooltip } from "antd";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -10,7 +10,7 @@ import { useTrumanHistory, type TrumanSnapshot } from "@/components/truman/use-t
 import { useTrumanStore, type TrumanScene } from "@/stores/use-truman-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { applyAnimation, castAnchor, castFacingOf, castGroups, moveKeyframe, movedCastGroups, removeKeyframe, removeKeyframesAt, seedTracks, setKeyframeEase, timelineDuration, upsertKeyframe, upsertKeyframes } from "@/lib/truman/animation";
-import { PRIMITIVES, addCamera, addPrimitive, buildSceneFromPrompt, faceCastGroup, moveCastGroup, removeBlock, removeCamera, type BlockoutPrimitive } from "@/lib/truman/scene-builder";
+import { PRIMITIVES, addCamera, addPrimitive, buildSceneFromPrompt, faceCastGroup, moveCastGroup, removeBlock, removeCamera, rotateObject, scaleObject, type BlockoutPrimitive } from "@/lib/truman/scene-builder";
 import { selectedBounds } from "@/lib/truman/pick";
 import type { CastFacing } from "@/lib/truman/cast-geometry";
 import { canRecordVideo, downloadBlob, recordBlockoutVideo } from "@/lib/truman/video-export";
@@ -515,14 +515,48 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
                     <section className="flex flex-col gap-2">
                         <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-400">{t("truman.selection")}</h3>
                         {selectedInfo && selectedBlock ? (
-                            <div className="flex items-center justify-between gap-2 rounded-lg border border-stone-200 bg-white/60 px-2.5 py-2 dark:border-stone-700 dark:bg-white/5">
-                                <div className="min-w-0">
-                                    <p className="truncate text-sm font-medium">{selectedBlock.label || t("truman.unnamedBlock")}</p>
-                                    <p className="truncate text-[11px] text-stone-400">
-                                        {t("truman.selectionInfo", { x: Math.round(selectedInfo.minX), y: Math.round(selectedInfo.minY), w: Math.round(selectedInfo.width), d: Math.round(selectedInfo.depth) })}
-                                    </p>
+                            <div className="flex flex-col gap-2">
+                                <div className="flex items-center justify-between gap-2 rounded-lg border border-stone-200 bg-white/60 px-2.5 py-2 dark:border-stone-700 dark:bg-white/5">
+                                    <div className="min-w-0">
+                                        <p className="truncate text-sm font-medium">{selectedBlock.label || t("truman.unnamedBlock")}</p>
+                                        <p className="truncate text-[11px] text-stone-400">
+                                            {t("truman.selectionInfo", { x: Math.round(selectedInfo.minX), y: Math.round(selectedInfo.minY), w: Math.round(selectedInfo.width), d: Math.round(selectedInfo.depth) })}
+                                        </p>
+                                    </div>
+                                    <Button danger size="small" icon={<Trash2 className="size-3.5" />} onClick={deleteSelected} aria-label={t("truman.deleteBlock")} />
                                 </div>
-                                <Button danger size="small" icon={<Trash2 className="size-3.5" />} onClick={deleteSelected} aria-label={t("truman.deleteBlock")} />
+                                {/* 旋转与缩放：按钮给的是**增量**，不是绝对值。
+                                    白模里没有「原始尺寸」可参照，绝对滑块会让人不知道
+                                    到底是相对什么在缩。旋转只能 90° —— 渲染器只吃 AABB。 */}
+                                <div className="grid grid-cols-2 gap-1.5">
+                                    <button
+                                        type="button"
+                                        onClick={() => selectedBlock && updateScene(scene.id, { scene: rotateObject(scene.scene, selectedBlock) })}
+                                        className="flex cursor-pointer items-center justify-center gap-1 rounded-lg border border-stone-200 bg-white/60 py-1.5 text-xs text-stone-600 transition hover:border-stone-300 hover:bg-stone-50 dark:border-stone-700 dark:bg-white/5 dark:text-stone-300 dark:hover:bg-white/10"
+                                    >
+                                        <RotateCw className="size-3.5" />
+                                        {t("truman.rotate90")}
+                                    </button>
+                                    <div className="grid grid-cols-2 gap-1">
+                                        <button
+                                            type="button"
+                                            onClick={() => selectedBlock && updateScene(scene.id, { scene: scaleObject(scene.scene, selectedBlock, 1.1) })}
+                                            className="cursor-pointer rounded-lg border border-stone-200 bg-white/60 py-1.5 text-xs text-stone-600 transition hover:border-stone-300 hover:bg-stone-50 dark:border-stone-700 dark:bg-white/5 dark:text-stone-300 dark:hover:bg-white/10"
+                                            aria-label={t("truman.scaleUp")}
+                                        >
+                                            {t("truman.scaleUpShort")}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => selectedBlock && updateScene(scene.id, { scene: scaleObject(scene.scene, selectedBlock, 1 / 1.1) })}
+                                            className="cursor-pointer rounded-lg border border-stone-200 bg-white/60 py-1.5 text-xs text-stone-600 transition hover:border-stone-300 hover:bg-stone-50 dark:border-stone-700 dark:bg-white/5 dark:text-stone-300 dark:hover:bg-white/10"
+                                            aria-label={t("truman.scaleDown")}
+                                        >
+                                            {t("truman.scaleDownShort")}
+                                        </button>
+                                    </div>
+                                </div>
+                                <p className="text-[11px] leading-4 text-stone-400">{t("truman.transformHint")}</p>
                             </div>
                         ) : (
                             <p className="text-[11px] leading-5 text-stone-400">{t("truman.selectionEmpty")}</p>
