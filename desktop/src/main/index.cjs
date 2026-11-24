@@ -367,27 +367,28 @@ async function runSmokeTest() {
       result.desktopMenu = await mainWindow.webContents.executeJavaScript("document.querySelector('[data-page=canvas]').textContent");
       if (result.desktopMenu !== '无界工作台') throw new Error('Desktop workbench label mismatch');
       result.navigation = await canvasContents.executeJavaScript(`(async () => {
-        // 启动必须停在首页：首页自带「首页 / 我的画布 / 我的资产」侧栏，
-        // 不再自动跳进上次的画布，也不再复用顶部导航。
+        // 启动必须停在首页，并且左侧导航是布局层提供的（首页 / 画布 / 资产都在里面）。
+        // 侧栏项是 <a>（用 Link 才能中键新开、右键复制地址），不是 button。
         const deadline = Date.now() + 10000;
-        while (!document.querySelector('aside nav button')) {
-          if (Date.now() > deadline) throw new Error('Home sidebar did not render');
+        const items = () => [...document.querySelectorAll('aside nav a')].map(link => link.textContent.trim());
+        while (items().length < 3) {
+          if (Date.now() > deadline) throw new Error('App sidebar did not render');
           await new Promise(resolve => setTimeout(resolve, 50));
         }
         if (location.pathname !== '/') throw new Error('Desktop did not start on the home page: ' + location.pathname);
-        const items = [...document.querySelectorAll('aside nav button')].map(button => button.textContent.trim());
-        if (JSON.stringify(items) !== JSON.stringify(['首页', '我的画布', '我的资产'])) {
-          throw new Error('Home sidebar entries mismatch: ' + JSON.stringify(items));
+        const labels = items();
+        if (JSON.stringify(labels) !== JSON.stringify(['首页', '我的画布', '我的资产'])) {
+          throw new Error('App sidebar entries mismatch: ' + JSON.stringify(labels));
         }
-        // 顶栏在首页隐藏，不应再出现「我的项目」这类死链。
+        // 「我的项目」已下线，不该再出现任何指向它的死链。
         if ([...document.querySelectorAll('a[href="/projects"]')].length) throw new Error('My Projects link should not exist');
-        const canvasEntry = [...document.querySelectorAll('aside nav button')].find(button => button.textContent.trim() === '我的画布');
+        const canvasEntry = [...document.querySelectorAll('aside nav a')].find(link => link.textContent.trim() === '我的画布');
         canvasEntry.click();
         while (document.querySelector('main h1')?.textContent !== '我的画布') {
           if (Date.now() > deadline) throw new Error('Canvas menu did not open its library');
           await new Promise(resolve => setTimeout(resolve, 50));
         }
-        return { order: items, path: location.pathname, search: location.search,
+        return { order: labels, path: location.pathname, search: location.search,
           active: canvasEntry.getAttribute('aria-current') };
       })()`);
       if (result.navigation.path !== '/' || result.navigation.search !== '?section=canvas' || result.navigation.active !== 'page') {
