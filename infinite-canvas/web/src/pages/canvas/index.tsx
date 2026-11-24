@@ -14,13 +14,16 @@ import { useCanvasUiStore } from "@/stores/canvas/use-canvas-ui-store";
 import { exportCanvasProjects } from "@/lib/canvas/canvas-export";
 import { importCanvasProjects } from "@/lib/canvas/canvas-import";
 import { hasAgentUrlBootstrap } from "@/lib/agent/agent-url-bootstrap";
+import { cn } from "@/lib/utils";
 
 // 画布库：列出所有已保存的画布。原先还有一个 /projects 入口共用本页、只换标题，
 // 两个入口指向同一批数据却没有区别，已经合并掉，这里不再接受 library 参数。
-export default function CanvasPage() {
+// embedded：作为首页外壳的一个面板内嵌时，不再渲染自己的外层留白，交给外壳控制。
+export default function CanvasPage({ embedded = false }: { embedded?: boolean } = {}) {
     const { message } = App.useApp();
     const { t } = useTranslation();
-    const libraryTitle = t("canvas.title");
+    // 内嵌到首页时用侧栏同一套叫法（我的画布），避免和侧栏标签「我的画布 / 无限画布」两套命名打架。
+    const libraryTitle = embedded ? t("home.sections.canvas") : t("canvas.title");
     const navigate = useNavigate();
     const [searchParams] = useSearchParams();
     const inputRef = useRef<HTMLInputElement>(null);
@@ -63,12 +66,12 @@ export default function CanvasPage() {
     if (hydrated && (mode === "new" || mode === "recent")) return <main className="flex h-full items-center justify-center bg-background text-sm text-stone-500">{t("canvas.opening")}</main>;
 
     return (
-        <main className="h-full overflow-auto bg-background text-stone-950 dark:text-stone-100">
-            <div className="mx-auto flex w-full max-w-6xl flex-col gap-8 px-6 py-10">
-                <header className="flex flex-wrap items-end justify-between gap-4 border-b border-stone-200 pb-6 dark:border-stone-800">
+        <main className={cn("h-full overflow-auto bg-background text-stone-950 dark:text-stone-100", embedded && "min-h-0 flex-1")}>
+            <div className={cn("mx-auto flex w-full max-w-6xl flex-col gap-8 px-6", embedded ? "py-6" : "py-10")}>
+                <header className={cn("flex flex-wrap items-end justify-between gap-4", embedded ? "border-b border-stone-200 pb-4 dark:border-stone-800" : "border-b border-stone-200 pb-6 dark:border-stone-800")}>
                     <div>
-                        <p className="text-xs text-stone-500">{t("canvas.library")}</p>
-                        <h1 className="mt-3 text-3xl font-semibold">{libraryTitle}</h1>
+                        {embedded ? null : <p className="text-xs text-stone-500">{t("canvas.library")}</p>}
+                        <h1 className={cn("font-semibold", embedded ? "text-2xl" : "mt-3 text-3xl")}>{libraryTitle}</h1>
                     </div>
                     <div className="flex items-center gap-2">
                         {selectedIds.length ? (

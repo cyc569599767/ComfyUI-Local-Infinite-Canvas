@@ -30,7 +30,8 @@ const kindOptions = ["all", "text", "image", "video", "audio"] as const;
 /** 手动新增支持的类型：视频一般由画布产出，这里不提供上传入口。 */
 const creatableKinds = ["text", "image", "audio"] as const;
 
-export default function AssetsPage() {
+/** embedded：作为首页外壳的一个面板内嵌，去掉自己的底纹并用更小的标题，避免和外壳背景叠成两层。 */
+export default function AssetsPage({ embedded = false }: { embedded?: boolean } = {}) {
     const { message } = App.useApp();
     const { t } = useTranslation();
     const copyText = useCopyText();
@@ -226,10 +227,10 @@ export default function AssetsPage() {
 
     return (
         <div className="flex h-full flex-col overflow-hidden bg-background text-stone-900 dark:text-stone-100">
-            <main className="min-h-0 flex-1 overflow-y-auto bg-[radial-gradient(#e5e7eb_1px,transparent_1px)] px-6 py-8 [background-size:16px_16px] dark:bg-[radial-gradient(rgba(245,245,244,.14)_1px,transparent_1px)]">
+            <main className={cn("min-h-0 flex-1 overflow-y-auto px-6", embedded ? "py-8" : "bg-[radial-gradient(#e5e7eb_1px,transparent_1px)] py-8 [background-size:16px_16px] dark:bg-[radial-gradient(rgba(245,245,244,.14)_1px,transparent_1px)]")}>
                 <div className="pb-8">
                     <div className="mx-auto max-w-5xl text-center">
-                        <h1 className="text-4xl font-semibold tracking-tight text-stone-950 dark:text-stone-100">{t("assets.title")}</h1>
+                        <h1 className={cn("font-semibold tracking-tight text-stone-950 dark:text-stone-100", embedded ? "text-2xl" : "text-4xl")}>{t(embedded ? "home.sections.assets" : "assets.title")}</h1>
                         <p className="mt-3 text-sm text-stone-500 dark:text-stone-400">{t("assets.description")}</p>
                     </div>
 
