@@ -1,11 +1,19 @@
 import { Pause, Play, Plus, SkipBack, Trash2 } from "lucide-react";
-import { Button, Tooltip } from "antd";
+import { Button, Select, Tooltip } from "antd";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import type { CastTrack } from "@/lib/truman/animation";
-import { timelineDuration } from "@/lib/truman/animation";
+import type { CastKeyframe, CastTrack, EaseName } from "@/lib/truman/animation";
+import { EASES, resolveEase } from "@/lib/truman/animation";
 import { cn } from "@/lib/utils";
+
+const EASE_LABEL_KEYS: Record<EaseName, string> = {
+    linear: "truman.easeLinear",
+    easeIn: "truman.easeIn",
+    easeOut: "truman.easeOut",
+    easeInOut: "truman.easeInOut",
+    hold: "truman.easeHold",
+};
 
 /**
  * 走位时间轴：一条轨道一个角色，菱形是关键帧，顶部是播放头。
@@ -13,6 +21,9 @@ import { cn } from "@/lib/utils";
  * 时间轴只负责「第几秒」这个标量，不碰场景数据 —— 采样与应用在
  * animation.ts 里，播放状态由编辑器持有。这样拖动播放头只是改一个数字，
  * 不需要重建整条场景。
+ *
+ * 缓动曲线挂在**起点帧**上（描述「从这一帧走到下一帧」），所以点中一个关键帧后，
+ * 工具栏出现曲线下拉；末帧没有下一帧，曲线入口就置灰。
  */
 export function CastTimeline({
     tracks,
@@ -26,6 +37,7 @@ export function CastTimeline({
     onAddKeyframe,
     onRemoveKeyframe,
     onMoveKeyframe,
+    onSetKeyframeEase,
 }: {
     tracks: CastTrack[];
     currentTime: number;
@@ -39,10 +51,12 @@ export function CastTimeline({
     onAddKeyframe: () => void;
     onRemoveKeyframe: (frameId: string) => void;
     onMoveKeyframe: (frameId: string, time: number) => void;
+    onSetKeyframeEase: (frameId: string, ease: EaseName) => void;
 }) {
     const { t } = useTranslation();
     const trackRef = useRef<HTMLDivElement>(null);
     const [dragFrame, setDragFrame] = useState<string>("");
+    const [selectedFrameId, setSelectedFrameId] = useState("");
 
     const ticks = useMemo(() => {
         // 每秒一条小刻度，整 5 秒一条大刻度；时间轴很长时只保留大刻度，避免糊成一片。
@@ -51,6 +65,21 @@ export function CastTimeline({
         for (let second = 0; second <= duration; second += step) result.push(second);
         return result;
     }, [duration]);
+
+    /** 选中的关键帧、它后面还有没有帧（决定曲线能不能调），以及它实际生效的曲线。 */
+    const selected = useMemo(() => {
+        for (const track of tracks) {
+            const index = track.keyframes.findIndex((frame) => frame.id === selectedFrameId);
+            if (index === -1) continue;
+            return { frame: track.keyframes[index]!, index, frames: track.keyframes, hasNext: index < track.keyframes.length - 1 };
+        }
+        return null;
+    }, [tracks, selectedFrameId]);
+
+    // 被删掉的帧不该继续占着选中态，否则工具栏会显示一个不存在的帧的曲线。
+    useEffect(() => {
+        if (selectedFrameId && !selected) setSelectedFrameId("");
+    }, [selected, selectedFrameId]);
 
     const timeFromEvent = (clientX: number) => {
         const element = trackRef.current;
@@ -72,9 +101,18 @@ export function CastTimeline({
         };
     }, [dragFrame]);
 
+    /** 悬停提示显示「实际生效」的曲线，而不是字段值 —— 缺省时字段是空的，但动画是有曲线的。 */
+    const frameTitle = (frames: CastKeyframe[], index: number) => {
+        const frame = frames[index]!;
+        const isLast = index === frames.length - 1;
+        const ease = t(EASE_LABEL_KEYS[resolveEase(frames, index)]);
+        const head = t("truman.keyframeAt", { time: frame.time.toFixed(1) });
+        return isLast ? head : `${head} · ${t("truman.easeOnFrame", { ease })}`;
+    };
+
     return (
         <div className="shrink-0 border-t border-stone-200 bg-white/60 px-4 py-2 dark:border-stone-800 dark:bg-white/[.03]">
-            <div className="mb-1.5 flex items-center gap-2">
+            <div className="mb-1.5 flex flex-wrap items-center gap-2">
                 <Tooltip title={t("truman.play")}>
                     <Button type="text" size="small" shape="circle" icon={playing ? <Pause className="size-3.5" /> : <Play className="size-3.5" />} onClick={onTogglePlay} aria-label={playing ? t("truman.pause") : t("truman.play")} />
                 </Tooltip>
@@ -89,6 +127,25 @@ export function CastTimeline({
                         <span className="text-xs">{t("truman.addKeyframe")}</span>
                     </Button>
                 </Tooltip>
+
+                {/* 缓动：选中关键帧后才出现。曲线属于「这一帧到下一帧」，末帧启用没有意义。 */}
+                {selected ? (
+                    <div className="ml-1 flex items-center gap-1.5">
+                        <span className="text-[11px] text-stone-400">{t("truman.easeForSegment")}</span>
+                        <Select
+                            size="small"
+                            value={resolveEase(selected.frames, selected.index)}
+                            disabled={!selected.hasNext}
+                            onChange={(value: EaseName) => onSetKeyframeEase(selected.frame.id, value)}
+                            options={EASES.map((ease) => ({ value: ease, label: t(EASE_LABEL_KEYS[ease]) }))}
+                            className="min-w-[104px]"
+                            aria-label={t("truman.ease")}
+                            popupMatchSelectWidth={false}
+                        />
+                        {selected.hasNext ? null : <span className="text-[11px] text-stone-400">{t("truman.easeLastFrame")}</span>}
+                    </div>
+                ) : null}
+
                 {tracks.length === 0 ? <span className="text-[11px] text-stone-400">{t("truman.noTracks")}</span> : null}
             </div>
 
@@ -140,16 +197,34 @@ export function CastTimeline({
                     <div className="flex flex-col gap-1 pt-0.5">
                         {tracks.map((track) => (
                             <div key={track.groupId} className="relative h-5 rounded bg-stone-100/70 dark:bg-white/5">
-                                {track.keyframes.map((frame) => (
+                                {/* 段线：把相邻关键帧连起来，曲线类型一眼可见。
+                                    hold 画成虚线（保持到下一帧才动），其余画实线。 */}
+                                {track.keyframes.slice(0, -1).map((frame, index) => {
+                                    const next = track.keyframes[index + 1]!;
+                                    return (
+                                        <span
+                                            key={`${frame.id}-seg`}
+                                            aria-hidden
+                                            className={cn("pointer-events-none absolute top-1/2 -translate-y-1/2", resolveEase(track.keyframes, index) === "hold" ? "border-t border-dashed border-stone-400 dark:border-stone-500" : "h-px bg-stone-400/70 dark:bg-stone-500")}
+                                            style={{
+                                                left: `${(frame.time / duration) * 100}%`,
+                                                width: `${((next.time - frame.time) / duration) * 100}%`,
+                                            }}
+                                        />
+                                    );
+                                })}
+                                {track.keyframes.map((frame, frameIndex) => (
                                     <span
                                         key={frame.id}
                                         role="button"
                                         tabIndex={0}
-                                        aria-label={t("truman.keyframeAt", { time: frame.time.toFixed(1) })}
-                                        title={t("truman.keyframeAt", { time: frame.time.toFixed(1) })}
+                                        aria-label={frameTitle(track.keyframes, frameIndex)}
+                                        title={frameTitle(track.keyframes, frameIndex)}
+                                        aria-pressed={frame.id === selectedFrameId}
                                         onPointerDown={(event) => {
                                             event.stopPropagation();
                                             setDragFrame(frame.id);
+                                            setSelectedFrameId(frame.id);
                                             onSelectGroup(track.groupId);
                                             onSeek(frame.time);
                                         }}
@@ -162,7 +237,14 @@ export function CastTimeline({
                                             event.stopPropagation();
                                             onRemoveKeyframe(frame.id);
                                         }}
-                                        className="absolute top-1/2 size-2.5 -translate-x-1/2 -translate-y-1/2 rotate-45 cursor-grab rounded-[1px] bg-stone-800 hover:bg-stone-950 dark:bg-stone-200 dark:hover:bg-white"
+                                        className={cn(
+                                            "absolute top-1/2 size-2.5 -translate-x-1/2 -translate-y-1/2 cursor-grab",
+                                            // hold 渲染成小方块（不旋转），其余是菱形 —— 硬切和插值一眼可分。
+                                            resolveEase(track.keyframes, frameIndex) === "hold" && frameIndex < track.keyframes.length - 1 ? "rounded-[1px]" : "rotate-45 rounded-[1px]",
+                                            frame.id === selectedFrameId
+                                                ? "bg-amber-500 ring-2 ring-amber-300 dark:bg-amber-400 dark:ring-amber-500/50"
+                                                : "bg-stone-800 hover:bg-stone-950 dark:bg-stone-200 dark:hover:bg-white",
+                                        )}
                                         style={{ left: `${(frame.time / duration) * 100}%` }}
                                     />
                                 ))}
@@ -173,7 +255,9 @@ export function CastTimeline({
             </div>
 
             {tracks.length ? (
-                <p className="mt-1 text-[11px] leading-4 text-stone-400">{t("truman.timelineHint")}</p>
+                <p className="mt-1 text-[11px] leading-4 text-stone-400">
+                    {t("truman.timelineHint")} {t("truman.easeHint")}
+                </p>
             ) : null}
         </div>
     );

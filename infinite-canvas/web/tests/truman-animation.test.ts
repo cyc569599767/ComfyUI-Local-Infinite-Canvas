@@ -5,16 +5,23 @@ import {
     applyAnimation,
     castAnchor,
     castGroups,
+    DEFAULT_EASE,
+    EASES,
+    easeProgress,
     moveKeyframe,
     movedCastGroups,
     removeKeyframe,
+    resolveEase,
     sampleTracks,
     seedTracks,
+    setKeyframeEase,
     sortKeyframes,
     timelineDuration,
     trackDuration,
     upsertKeyframe,
+    type CastKeyframe,
     type CastTrack,
+    type EaseName,
 } from "../src/lib/truman/animation";
 import { buildSceneFromPrompt } from "../src/lib/truman/scene-builder";
 
@@ -215,4 +222,239 @@ test("movedCastGroups 只报角色组，建筑位移不算走位", () => {
     const building = scene.blocks.find((item) => !item.groupId)!;
     const movedBuilding = { ...scene, blocks: scene.blocks.map((item) => (item.id === building.id ? { ...item, x: item.x + 10 } : item)) };
     expect(movedCastGroups(scene, movedBuilding)).toEqual([]);
+});
+// ── 缓动曲线 ──
+// 曲线最容易错的三处：端点不精确（角色到不了终点）、曲线挂错帧（改后面影响前面）、
+// 相位仍按时间推进（减速时腿还在原速摆，看着像溜冰）。
+
+test("所有曲线的端点精确为 0 与 1，越界输入被夹住", () => {
+    for (const ease of EASES) {
+        expect(easeProgress(ease, 0)).toBe(0);
+        expect(easeProgress(ease, 1)).toBe(1);
+        // 越界不该外推成负位移或超出终点
+        expect(easeProgress(ease, -3)).toBe(0);
+        expect(easeProgress(ease, 4)).toBe(1);
+    }
+    // 缺省值必须和显式传 DEFAULT_EASE 完全一致（旧数据没有 ease 字段）
+    expect(easeProgress(undefined, 0.37)).toBe(easeProgress(DEFAULT_EASE, 0.37));
+});
+
+test("linear 与改动前逐点一致", () => {
+    for (const ratio of [0, 0.1, 0.25, 0.5, 0.9, 1]) {
+        expect(easeProgress("linear", ratio)).toBeCloseTo(ratio, 10);
+    }
+});
+
+test("easeInOut 起步与刹车都接近静止，中段才到最快", () => {
+    // 前 10% 走的路程应远小于线性的 10%：这就是「起步不突兀」
+    expect(easeProgress("easeInOut", 0.1)).toBeLessThan(0.1 * 0.4);
+    // 后 10% 同理：刹得住
+    expect(1 - easeProgress("easeInOut", 0.9)).toBeLessThan(0.1 * 0.4);
+    // 中点是半程，且曲线关于中点对称
+    expect(easeProgress("easeInOut", 0.5)).toBeCloseTo(0.5, 10);
+    expect(easeProgress("easeInOut", 0.5 - 0.2) + easeProgress("easeInOut", 0.5 + 0.2)).toBeCloseTo(1, 10);
+});
+
+test("曲线单调递增，角色不会倒退", () => {
+    for (const ease of EASES) {
+        let previous = -1;
+        for (let step = 0; step <= 100; step++) {
+            const value = easeProgress(ease, step / 100);
+            expect(value).toBeGreaterThanOrEqual(previous);
+            previous = value;
+        }
+    }
+});
+
+test("缓动真的改变了中途位置，但不改变端点", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    const torsoOf = (source: typeof scene) => source.blocks.find((item) => item.groupId === "cast-0" && item.part === "torso")!;
+    const make = (ease: EaseName) => [{ ...trackOf("cast-0", [[0, anchor.x, anchor.y], [4, anchor.x + 400, anchor.y]]), keyframes: [{ id: "a", groupId: "cast-0", time: 0, x: anchor.x, y: anchor.y, ease }, { id: "b", groupId: "cast-0", time: 4, x: anchor.x + 400, y: anchor.y }] }];
+    const linearMid = torsoOf(applyAnimation(scene, make("linear"), 1)).x;
+    const easedMid = torsoOf(applyAnimation(scene, make("easeInOut"), 1)).x;
+    // 1 秒是 1/4 段：linear 走 100，easeInOut 应明显更少
+    expect(linearMid - anchor.x).toBeCloseTo(100, 5);
+    expect(easedMid - anchor.x).toBeLessThan(100 * 0.8);
+    // 两端仍然精确落在关键帧上
+    for (const ease of EASES) {
+        expect(torsoOf(applyAnimation(scene, make(ease), 0)).x).toBeCloseTo(anchor.x, 5);
+        expect(torsoOf(applyAnimation(scene, make(ease), 4)).x).toBeCloseTo(anchor.x + 400, 5);
+    }
+});
+
+test("hold 停在本帧，到下一帧才瞬移", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    const tracks: CastTrack[] = [
+        {
+            groupId: "cast-0",
+            label: "cast-0",
+            keyframes: [
+                { id: "a", groupId: "cast-0", time: 0, x: anchor.x, y: anchor.y, ease: "hold" },
+                { id: "b", groupId: "cast-0", time: 3, x: anchor.x + 300, y: anchor.y },
+            ],
+        },
+    ];
+    const torsoOf = (time: number) => applyAnimation(scene, tracks, time).blocks.find((item) => item.groupId === "cast-0" && item.part === "torso")!.x;
+    expect(torsoOf(0)).toBeCloseTo(anchor.x, 5);
+    expect(torsoOf(1.5)).toBeCloseTo(anchor.x, 5);
+    expect(torsoOf(2.99)).toBeCloseTo(anchor.x, 5);
+    expect(torsoOf(3)).toBeCloseTo(anchor.x + 300, 5);
+});
+
+test("曲线挂在起点帧：改后一帧的曲线不影响前一段", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    const base: CastTrack[] = [
+        {
+            groupId: "cast-0",
+            label: "cast-0",
+            keyframes: [
+                { id: "a", groupId: "cast-0", time: 0, x: anchor.x, y: anchor.y },
+                { id: "b", groupId: "cast-0", time: 2, x: anchor.x + 200, y: anchor.y },
+                { id: "c", groupId: "cast-0", time: 4, x: anchor.x + 400, y: anchor.y },
+            ],
+        },
+    ];
+    const torsoAt = (tracks: CastTrack[], time: number) => applyAnimation(scene, tracks, time).blocks.find((item) => item.groupId === "cast-0" && item.part === "torso")!.x;
+    // 把中段（b→c）改成 hold，0–2 秒之间必须完全不变
+    const edited = setKeyframeEase(base, "b", "hold");
+    expect(torsoAt(edited, 1)).toBeCloseTo(torsoAt(base, 1), 10);
+    // 但 2–4 秒之间确实变成保持
+    expect(torsoAt(edited, 3)).toBeCloseTo(torsoAt(base, 2), 5);
+});
+
+test("setKeyframeEase 只改目标帧，其它帧与其它轨道不动", () => {
+    const tracks: CastTrack[] = [
+        { ...trackOf("cast-0", [[0, 0, 0], [2, 10, 0]]), keyframes: [{ id: "a", groupId: "cast-0", time: 0, x: 0, y: 0 }, { id: "b", groupId: "cast-0", time: 2, x: 10, y: 0 }] },
+        { ...trackOf("cast-1", [[0, 5, 5]]), keyframes: [{ id: "c", groupId: "cast-1", time: 0, x: 5, y: 5 }] },
+    ];
+    const next = setKeyframeEase(tracks, "a", "easeIn");
+    expect(next[0]!.keyframes[0]!.ease).toBe("easeIn");
+    expect(next[0]!.keyframes[1]!.ease).toBeUndefined();
+    expect(next[1]).toBe(tracks[1]!);
+});
+
+test("步态按累计步程推进：速度不同但走了同样距离时，腿的姿态相同", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    // 同样走 120 单位，一条用 2 秒、一条用 8 秒；在各自「刚走完 120」的时刻比较
+    const fast: CastTrack[] = [{ ...trackOf("cast-0", [[0, anchor.x, anchor.y], [2, anchor.x + 120, anchor.y]]), keyframes: [{ id: "f0", groupId: "cast-0", time: 0, x: anchor.x, y: anchor.y, ease: "linear" }, { id: "f1", groupId: "cast-0", time: 2, x: anchor.x + 120, y: anchor.y }] }];
+    const slow: CastTrack[] = [{ ...trackOf("cast-0", [[0, anchor.x, anchor.y], [8, anchor.x + 120, anchor.y]]), keyframes: [{ id: "s0", groupId: "cast-0", time: 0, x: anchor.x, y: anchor.y, ease: "linear" }, { id: "s1", groupId: "cast-0", time: 8, x: anchor.x + 120, y: anchor.y }] }];
+    const legsAt = (tracks: CastTrack[], time: number) =>
+        applyAnimation(scene, tracks, time)
+            .blocks.filter((item) => item.groupId === "cast-0" && item.part === "leg")
+            .map((item) => Math.round((item.x - anchor.x) * 1000) / 1000);
+    // 1 秒走完一半 = 2 秒走完一半，位移一样，腿部偏移也该一样
+    expect(legsAt(slow, 1)).toEqual(legsAt(fast, 0.25));
+});
+
+test("减速到接近静止时腿收回原位，且收的过程是连续的（不溜冰、不弹跳）", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    // easeOut 在尾段速度趋近 0
+    const tracks: CastTrack[] = [
+        {
+            groupId: "cast-0",
+            label: "cast-0",
+            keyframes: [
+                { id: "a", groupId: "cast-0", time: 0, x: anchor.x, y: anchor.y, ease: "easeOut" },
+                { id: "b", groupId: "cast-0", time: 4, x: anchor.x + 200, y: anchor.y },
+            ],
+        },
+    ];
+    // 用「腿相对躯干」的偏移衡量摆动：绝对坐标里还含着 200 位移，不能直接比基准。
+    const legOffsets = (time: number) => {
+        const blocks = applyAnimation(scene, tracks, time).blocks;
+        const torso = blocks.find((item) => item.groupId === "cast-0" && item.part === "torso")!;
+        return blocks.filter((item) => item.groupId === "cast-0" && item.part === "leg").map((item) => item.x - torso.x);
+    };
+    // 终点速度低于满摆幅阈值，腿应基本收回（相对躯干偏移只剩一点点余量）
+    expect(legOffsets(4).every((value) => Math.abs(value) < 1.5)).toBe(true);
+    // 收的过程连续：末段每一小步的变化都小于摆幅本身，不会「突然弹回」
+    let previous = legOffsets(3.9);
+    for (const time of [3.93, 3.95, 3.97, 3.99, 4]) {
+        const current = legOffsets(time);
+        // 单步变化不超过 0.6 单位：满摆幅是 2.6，弹跳会一次跳掉大半个摆幅
+        for (let index = 0; index < current.length; index++) {
+            expect(Math.abs(current[index]! - previous[index]!)).toBeLessThan(0.6);
+        }
+        previous = current;
+    }
+});
+
+test("起步是从静止加速出来的：前 0.2 秒走的距离远小于匀速", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    // 4 秒走 400 单位，匀速应为 100 单位/秒
+    const tracks: CastTrack[] = [
+        {
+            groupId: "cast-0",
+            label: "cast-0",
+            keyframes: [
+                { id: "a", groupId: "cast-0", time: 0, x: anchor.x, y: anchor.y, ease: "easeInOut" },
+                { id: "b", groupId: "cast-0", time: 4, x: anchor.x + 400, y: anchor.y },
+            ],
+        },
+    ];
+    const torsoX = (time: number) => applyAnimation(scene, tracks, time).blocks.find((item) => item.groupId === "cast-0" && item.part === "torso")!.x;
+    const firstStep = torsoX(0.2) - torsoX(0);
+    // 线性会是 20；缓动起步应明显更少（约 3）
+    expect(firstStep).toBeLessThan(20 * 0.4);
+    expect(firstStep).toBeGreaterThan(0);
+    // 但整段总位移必须一点不少
+    expect(torsoX(4) - torsoX(0)).toBeCloseTo(400, 5);
+});
+
+// ── 缺省曲线策略 ──
+// 一律 easeInOut 的坑：多段走位会在每个中间关键帧减速到零再加速，转角一顿一顿。
+
+test("没有显式设置时：首段只缓起步、末段只缓刹车、中间匀速", () => {
+    const frames: CastKeyframe[] = [
+        { id: "a", groupId: "cast-0", time: 0, x: 0, y: 0 },
+        { id: "b", groupId: "cast-0", time: 2, x: 100, y: 0 },
+        { id: "c", groupId: "cast-0", time: 4, x: 200, y: 0 },
+        { id: "d", groupId: "cast-0", time: 6, x: 300, y: 0 },
+    ];
+    // 首段只缓起步（段末速度仍高，能接上下一段）
+    expect(resolveEase(frames, 0)).toBe("easeIn");
+    // 末段只缓刹车（段初速度高，能接住上一段）
+    expect(resolveEase(frames, frames.length - 2)).toBe("easeOut");
+    // 中间段匀速，否则每个转角都要停一下
+    expect(resolveEase(frames, 1)).toBe("linear");
+    // 一段到底（两帧）：两头都缓
+    expect(resolveEase(frames.slice(0, 2), 0)).toBe(DEFAULT_EASE);
+    // 单帧没有段，给什么都是同一个值，不该崩
+    expect(resolveEase(frames.slice(0, 1), 0)).toBe(DEFAULT_EASE);
+});
+
+test("显式设置过的曲线优先于缺省策略", () => {
+    const frames: CastKeyframe[] = [
+        { id: "a", groupId: "cast-0", time: 0, x: 0, y: 0, ease: "hold" },
+        { id: "b", groupId: "cast-0", time: 2, x: 100, y: 0, ease: "easeIn" },
+        { id: "c", groupId: "cast-0", time: 4, x: 200, y: 0 },
+    ];
+    expect(resolveEase(frames, 0)).toBe("hold");
+    // 中间段本来默认 linear，显式设成 easeIn 就按显式来
+    expect(resolveEase(frames, 1)).toBe("easeIn");
+});
+
+test("多段走位穿过中间关键帧时速度不为零（不顿挫）", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    // 三个关键帧、两段：如果中间帧也套 easeInOut，t=1s 附近的瞬时速度会趋近 0
+    const tracks: CastTrack[] = [
+        {
+            groupId: "cast-0",
+            label: "cast-0",
+            keyframes: [
+                { id: "a", groupId: "cast-0", time: 0, x: anchor.x, y: anchor.y },
+                { id: "b", groupId: "cast-0", time: 2, x: anchor.x + 200, y: anchor.y },
+                { id: "c", groupId: "cast-0", time: 4, x: anchor.x + 400, y: anchor.y },
+            ],
+        },
+    ];
+    // 中间关键帧前后各 0.05 秒的速度：应为 100 单位/秒（匀速穿过去），不是接近 0
+    for (const time of [1.95, 2.0, 2.05]) {
+        const sample = sampleTracks(tracks, time)[0]!;
+        expect(Math.abs(sample.vx)).toBeGreaterThan(80);
+    }
+    // 起步处速度接近 0：这才是缓动的效果
+    expect(Math.abs(sampleTracks(tracks, 0.02)[0]!.vx)).toBeLessThan(20);
+    // 终点处速度也接近 0
+    expect(Math.abs(sampleTracks(tracks, 3.98)[0]!.vx)).toBeLessThan(20);
 });

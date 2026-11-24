@@ -8,7 +8,7 @@ import { BlockoutSvg } from "@/components/truman/blockout-svg";
 import { CastTimeline } from "@/components/truman/cast-timeline";
 import { useTrumanStore, type TrumanScene } from "@/stores/use-truman-store";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { applyAnimation, castAnchor, castGroups, moveKeyframe, movedCastGroups, removeKeyframe, seedTracks, timelineDuration, upsertKeyframe } from "@/lib/truman/animation";
+import { applyAnimation, castAnchor, castGroups, moveKeyframe, movedCastGroups, removeKeyframe, seedTracks, setKeyframeEase, timelineDuration, upsertKeyframe } from "@/lib/truman/animation";
 import { PRIMITIVES, addCamera, addPrimitive, buildSceneFromPrompt, faceCastGroup, moveCastGroup, removeBlock, removeCamera, type BlockoutPrimitive } from "@/lib/truman/scene-builder";
 import { selectedBounds } from "@/lib/truman/pick";
 import type { BlockoutCamera } from "@/lib/truman/blockout";
@@ -325,6 +325,7 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
                         onAddKeyframe={addKeyframeAtCursor}
                         onRemoveKeyframe={(frameId) => updateScene(scene.id, { tracks: removeKeyframe(tracks, frameId) })}
                         onMoveKeyframe={(frameId, nextTime) => updateScene(scene.id, { tracks: moveKeyframe(tracks, frameId, nextTime) })}
+                        onSetKeyframeEase={(frameId, ease) => updateScene(scene.id, { tracks: setKeyframeEase(tracks, frameId, ease) })}
                     />
                 </div>
 

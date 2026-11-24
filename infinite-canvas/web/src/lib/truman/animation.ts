@@ -15,6 +15,77 @@ import type { BlockoutBlock, BlockoutScene } from "@/lib/truman/blockout";
  * 7 个 WebGL 上下文，得不偿失。用位移伪造的走姿在缩略图尺寸下足够读。
  */
 
+/**
+ * 关键帧之间的插值曲线。
+ *
+ * 每条曲线描述「从本帧走到下一帧」的过程，而不是进入本帧的过程 ——
+ * 这样动画师改某一帧的曲线时，影响的是它后面那一段，符合直觉。
+ */
+export type EaseName = "linear" | "easeIn" | "easeOut" | "easeInOut" | "hold";
+
+/** 下拉框里的顺序：默认项放第一个。 */
+export const EASES: EaseName[] = ["easeInOut", "linear", "easeIn", "easeOut", "hold"];
+
+/**
+ * 缺省曲线。
+ *
+ * 用 easeInOut 而不是线性：白模里绝大多数走位是「从 A 走到 B」，
+ * 线性起步和刹车都是瞬间到全速，看着像贴地滑行；两端各缓一下才像人走路。
+ * 旧数据没有这个字段，正好全部落到这个默认值上，不必写迁移。
+ */
+export const DEFAULT_EASE: EaseName = "easeInOut";
+
+/**
+ * 某一段（第 index 帧 → 第 index+1 帧）实际用的曲线。
+ *
+ * 没显式设置时**不是**一律 easeInOut。连套 easeInOut 的问题是每段两端速度都为 0，
+ * 角色走一条多段折线时会在每个中间关键帧停一下再起步 —— 一顿一顿。
+ *
+ * 规则按「整条走位的起停」而不是「每段的起停」来定：
+ * - 一段到底（两帧）：easeInOut，两头都缓；
+ * - 首段：easeIn —— 只缓起步，段末速度正高，直接接上下一段；
+ * - 末段：easeOut —— 只缓刹车，段初速度正高，从上一段接过来；
+ * - 中间段：linear —— 匀速通过，转角不停顿。
+ *
+ * 用户显式设置过的帧优先，怎么调都不受这条规则影响。
+ */
+export function resolveEase(frames: CastKeyframe[], index: number): EaseName {
+    const explicit = frames[index]?.ease;
+    if (explicit) return explicit;
+    if (frames.length < 2) return DEFAULT_EASE;
+    if (frames.length === 2) return DEFAULT_EASE;
+    if (index === 0) return "easeIn";
+    if (index === frames.length - 2) return "easeOut";
+    return "linear";
+}
+
+/**
+ * 把 0..1 的线性进度映射成缓动后的进度。
+ *
+ * 用的是二次和 smoothstep，不引贝塞尔求解器：这些曲线单调、端点精确为 0/1，
+ * 而且和画布上真实的 CSS 曲线不需要一致 —— 只要视觉上够顺。
+ *
+ * `hold` 是「保持到下一帧再瞬移」，用来做有意的硬切；
+ * 它不是插值，所以 t<1 时进度恒为 0。
+ */
+export function easeProgress(ease: EaseName | undefined, progress: number): number {
+    const t = progress <= 0 ? 0 : progress >= 1 ? 1 : progress;
+    switch (ease ?? DEFAULT_EASE) {
+        case "linear":
+            return t;
+        case "easeIn":
+            return t * t;
+        case "easeOut":
+            return 1 - (1 - t) * (1 - t);
+        case "hold":
+            return t >= 1 ? 1 : 0;
+        case "easeInOut":
+        default:
+            // smoothstep：两端导数为 0，所以起步与刹车都是渐进的。
+            return t * t * (3 - 2 * t);
+    }
+}
+
 export type CastKeyframe = {
     id: string;
     /** 角色组（cast-0 / cast-1 …），与方块上的 groupId 对应。 */
@@ -24,6 +95,8 @@ export type CastKeyframe = {
     /** 该时刻角色包围盒左上角的位置；用组锚点而不是中心，避免尺寸变化时抖动。 */
     x: number;
     y: number;
+    /** 本帧到下一帧之间的插值曲线；缺省按 DEFAULT_EASE 处理。 */
+    ease?: EaseName;
 };
 
 export type CastTrack = {
@@ -32,14 +105,31 @@ export type CastTrack = {
     keyframes: CastKeyframe[];
 };
 
-/** 采样结果：某角色的位置与行进速度（速度用来决定要不要摆腿）。 */
-export type CastSample = { groupId: string; x: number; y: number; vx: number; vy: number };
+/** 采样结果：某角色的位置、行进速度（决定要不要摆腿）与累计步程（决定摆到第几下）。 */
+export type CastSample = { groupId: string; x: number; y: number; vx: number; vy: number; traveled: number };
 
-const DEFAULT_CADENCE = 2.2; // 每秒迈几步（单脚）
 const LEG_SWING = 2.6; // 腿沿行进方向的最大位移
 const ARM_SWING = 2.2;
 const LEG_LIFT = 1.6; // 抬脚高度
 const BOB = 0.5; // 躯干上下起伏
+/**
+ * 摆幅达到满值所需的步速（单位/秒）。
+ *
+ * 早期版本用「速度低于 0.5 直接不摆腿」的硬阈值，问题是缓动把速度压到阈值那一刻，
+ * 腿会从接近满摆幅瞬间弹回原位 —— 停止时看得见一下抽动。
+ * 改成按速度线性收幅：速度降到 0 时摆幅也刚好是 0，动作是收敛的。
+ * 正常步速有几十单位/秒，6 这个阈值只在收尾那一瞬起作用。
+ */
+const FULL_SWING_SPEED = 6;
+/**
+ * 一个完整步态周期走多远（场景单位）。
+ *
+ * 步频按「走了多远」而不是「过了多久」推进：加了缓动之后速度是变的，
+ * 若仍按时间固定 2.2Hz 摆腿，角色减速时脚还在原速划水 —— 也就是溜冰。
+ * 按步程推进时，慢下来腿自然跟着慢下来，停住腿也停下。
+ * 24 单位约合原来 50 单位/秒 × 2.2Hz 的观感。
+ */
+const STRIDE = 24;
 
 /**
  * 场景可用的角色组。
@@ -88,8 +178,33 @@ export function sampleTracks(tracks: CastTrack[], time: number): CastSample[] {
         const now = sampleTrackAt(frames, time);
         const ahead = sampleTrackAt(frames, time + epsilon);
         const behind = sampleTrackAt(frames, time - epsilon);
-        return [{ groupId: track.groupId, x: now.x, y: now.y, vx: (ahead.x - behind.x) / (2 * epsilon), vy: (ahead.y - behind.y) / (2 * epsilon) }];
+        return [{ groupId: track.groupId, x: now.x, y: now.y, vx: (ahead.x - behind.x) / (2 * epsilon), vy: (ahead.y - behind.y) / (2 * epsilon), traveled: traveledAt(frames, time) }];
     });
+}
+
+/**
+ * 从首帧起累计走了多远（场景单位）。
+ *
+ * 每段都是直线，所以「段内已走距离 = 段长 × 缓动进度」，是精确值而不是近似 ——
+ * 不必对曲线做数值积分。步态相位拿它来算，减速时腿自然慢下来。
+ */
+function traveledAt(frames: CastKeyframe[], time: number): number {
+    if (time <= frames[0]!.time) return 0;
+    let total = 0;
+    for (let index = 0; index < frames.length - 1; index++) {
+        const from = frames[index]!;
+        const to = frames[index + 1]!;
+        const length = Math.hypot(to.x - from.x, to.y - from.y);
+        const span = to.time - from.time;
+        if (span <= 0) continue;
+        if (time >= to.time) {
+            total += length;
+            continue;
+        }
+        if (time > from.time) total += length * easeProgress(resolveEase(frames, index), (time - from.time) / span);
+        break;
+    }
+    return total;
 }
 
 function sampleTrackAt(frames: CastKeyframe[], time: number) {
@@ -101,7 +216,8 @@ function sampleTrackAt(frames: CastKeyframe[], time: number) {
         const to = frames[index + 1]!;
         if (time < from.time || time > to.time) continue;
         const span = to.time - from.time;
-        const ratio = span <= 0 ? 0 : (time - from.time) / span;
+        // 曲线归属于「起点帧」：改这一帧的曲线影响的是它之后那一段。
+        const ratio = span <= 0 ? 0 : easeProgress(resolveEase(frames, index), (time - from.time) / span);
         return { x: from.x + (to.x - from.x) * ratio, y: from.y + (to.y - from.y) * ratio };
     }
     return { x: last.x, y: last.y };
@@ -120,12 +236,12 @@ export function applyAnimation(scene: BlockoutScene, tracks: CastTrack[], time: 
     const samples = sampleTracks(tracks, time);
     if (!samples.length) return scene;
 
-    const targets = new Map<string, { x: number; y: number; vx: number; vy: number; currentX: number; currentY: number }>();
+    const targets = new Map<string, { x: number; y: number; vx: number; vy: number; traveled: number; currentX: number; currentY: number }>();
     for (const sample of samples) {
         const anchor = castAnchor(scene, sample.groupId);
         // 轨道可能指向已被删除的角色组；不跳过会白白算一遍再返回新对象。
         if (!anchor) continue;
-        targets.set(sample.groupId, { x: sample.x, y: sample.y, vx: sample.vx, vy: sample.vy, currentX: anchor.x, currentY: anchor.y });
+        targets.set(sample.groupId, { x: sample.x, y: sample.y, vx: sample.vx, vy: sample.vy, traveled: sample.traveled, currentX: anchor.x, currentY: anchor.y });
     }
     if (!targets.size) return scene;
 
@@ -135,7 +251,7 @@ export function applyAnimation(scene: BlockoutScene, tracks: CastTrack[], time: 
         if (!target) return item;
         // 组内每块按「目标锚点 − 当前锚点」整体平移，保持部件相对位置不变。
         const moved: BlockoutBlock = { ...item, x: item.x + (target.x - target.currentX), y: item.y + (target.y - target.currentY) };
-        return poseBlock(moved, item, target, time);
+        return poseBlock(moved, item, target);
     });
     return { ...scene, blocks };
 }
@@ -146,21 +262,26 @@ export function applyAnimation(scene: BlockoutScene, tracks: CastTrack[], time: 
  * 迈腿沿「行进方向」摆：速度主要在 x 上就左右摆，否则前后摆。
  * 手臂与同侧腿反相，躯干做双倍频轻微起伏 —— 这三条就能让方块人看起来在走，
  * 而不是贴地滑行。
+ *
+ * 相位按**累计步程**推进（见 STRIDE），摆幅按**速度**收放（见 FULL_SWING_SPEED）：
+ * 两者都随缓动曲线走，所以起步时从静止加速起来、刹车时脚自然收住，
+ * 而不是「一直满摆幅摆到某一帧突然停下」。
  */
-function poseBlock(moved: BlockoutBlock, original: BlockoutBlock, offset: { vx: number; vy: number }, time: number): BlockoutBlock {
+function poseBlock(moved: BlockoutBlock, original: BlockoutBlock, offset: { vx: number; vy: number; traveled: number }): BlockoutBlock {
     const part = original.part;
     // 没有关节标记的部件（建筑、车、树）原样返回。
     if (!part) return moved;
     const speed = Math.hypot(offset.vx, offset.vy);
-    // 低于半速就当站定：否则关键帧端点外的微小抖动会让角色原地踏步。
-    const moving = speed > 0.5;
-    const phase = time * DEFAULT_CADENCE * Math.PI * 2;
+    // 摆幅系数 0..1：静止时为 0，达到 FULL_SWING_SPEED 时为满摆幅。
+    // 没有硬阈值，因此减速到底的过程是连续的，不会在最后一帧弹回。
+    const swingScale = Math.min(1, speed / FULL_SWING_SPEED);
+    if (swingScale <= 0) return moved;
+    const phase = (offset.traveled / STRIDE) * Math.PI * 2;
     const alongX = Math.abs(offset.vx) >= Math.abs(offset.vy);
     const sign = original.side === "left" ? 1 : -1;
+    const swing = Math.sin(phase) * sign * swingScale;
 
     if (part === "leg") {
-        if (!moving) return moved;
-        const swing = Math.sin(phase) * sign;
         return {
             ...moved,
             x: alongX ? moved.x + swing * LEG_SWING : moved.x,
@@ -170,18 +291,15 @@ function poseBlock(moved: BlockoutBlock, original: BlockoutBlock, offset: { vx: 
         };
     }
     if (part === "arm") {
-        if (!moving) return moved;
         // 手臂与同侧腿反相。
-        const swing = -Math.sin(phase) * sign;
         return {
             ...moved,
-            x: alongX ? moved.x + swing * ARM_SWING : moved.x,
-            y: alongX ? moved.y : moved.y + swing * ARM_SWING,
+            x: alongX ? moved.x - swing * ARM_SWING : moved.x,
+            y: alongX ? moved.y : moved.y - swing * ARM_SWING,
         };
     }
-    if (!moving) return moved;
     // 双倍频起伏：每迈一步身体上下一次。
-    const bob = Math.abs(Math.sin(phase)) * BOB;
+    const bob = Math.abs(Math.sin(phase)) * BOB * swingScale;
     return { ...moved, z: (moved.z ?? 0) + bob };
 }
 
@@ -230,6 +348,22 @@ export function moveKeyframe(tracks: CastTrack[], frameId: string, time: number)
         ...track,
         keyframes: sortKeyframes(track.keyframes.map((frame) => (frame.id === frameId ? { ...frame, time: Math.max(0, time) } : frame))),
     }));
+}
+
+/**
+ * 改某个关键帧的缓动曲线。
+ *
+ * 曲线描述的是「从这一帧到下一帧」，所以末帧改了不会有可见效果 ——
+ * 界面那边会把末帧的曲线入口置灰，避免用户白调。
+ *
+ * 只重建命中的那条轨道，其它轨道原样返回：编辑器每改一次都会整批写回 store，
+ * 无差别 map 会让所有轨道都换新引用，进而触发全场景重渲染。
+ */
+export function setKeyframeEase(tracks: CastTrack[], frameId: string, ease: EaseName): CastTrack[] {
+    return tracks.map((track) => {
+        if (!track.keyframes.some((frame) => frame.id === frameId)) return track;
+        return { ...track, keyframes: track.keyframes.map((frame) => (frame.id === frameId ? { ...frame, ease } : frame)) };
+    });
 }
 
 /** 场景里所有角色都还没关键帧时，用当前站位给每个角色补一条 t=0 的起始帧。 */
