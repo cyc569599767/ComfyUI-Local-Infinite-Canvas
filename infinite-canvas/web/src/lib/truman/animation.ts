@@ -450,6 +450,42 @@ export function removeKeyframe(tracks: CastTrack[], frameId: string): CastTrack[
         .filter((track) => track.keyframes.length > 0);
 }
 
+/**
+ * 一次给多个角色打同一时刻的关键帧。
+ *
+ * 为什么需要它：群戏里「所有人一起停下 / 一起开走」是常态，
+ * 逐个角色点「记录走位」既慢又容易漏掉一个 —— 漏掉的那个会在
+ * 别人停住时继续往前走，剪出来才发现。
+ *
+ * 走的是逐组 upsert 而不是新写一套：upsert 已经处理了「同一时刻覆盖而不是叠加」
+ * 和「label / facing 别丢」这些细节，再写一遍必然漏。
+ */
+export function upsertKeyframes(
+    tracks: CastTrack[],
+    time: number,
+    entries: Array<{ groupId: string; anchor: { x: number; y: number }; label?: string; facing?: CastFacing }>,
+    tolerance = 0.08,
+): CastTrack[] {
+    return entries.reduce((accumulated, entry) => upsertKeyframe(accumulated, entry.groupId, time, entry.anchor, { label: entry.label, facing: entry.facing, tolerance }), tracks);
+}
+
+/**
+ * 删除某个时刻附近的全部关键帧（所有轨道）。
+ *
+ * 与「逐个点掉菱形」相比，这个更符合「这一拍不要了」的直觉：
+ * 群戏里删一帧通常指所有角色在这一刻的记录，只删其中一条会留下半拍。
+ */
+export function removeKeyframesAt(tracks: CastTrack[], time: number, tolerance = 0.08): CastTrack[] {
+    return tracks
+        .map((track) => ({ ...track, keyframes: track.keyframes.filter((frame) => Math.abs(frame.time - time) > tolerance) }))
+        .filter((track) => track.keyframes.length > 0);
+}
+
+/** 找出所有轨道里，与给定时刻重合（容差内）的关键帧。 */
+export function keyframesAt(tracks: CastTrack[], time: number, tolerance = 0.08): Array<{ groupId: string; frameId: string }> {
+    return tracks.flatMap((track) => track.keyframes.filter((frame) => Math.abs(frame.time - time) <= tolerance).map((frame) => ({ groupId: track.groupId, frameId: frame.id })));
+}
+
 /** 拖动时间轴上关键帧的时刻；夹在 0 以上，避免负时间。 */
 export function moveKeyframe(tracks: CastTrack[], frameId: string, time: number): CastTrack[] {
     return tracks.map((track) => ({

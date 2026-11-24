@@ -30,7 +30,7 @@ export function CastTimeline({
     currentTime,
     duration,
     playing,
-    selectedGroupId,
+    selectedGroupIds,
     onSeek,
     onTogglePlay,
     onSelectGroup,
@@ -38,13 +38,15 @@ export function CastTimeline({
     onRemoveKeyframe,
     onMoveKeyframe,
     onSetKeyframeEase,
+    onRemoveFrameAt,
 }: {
     tracks: CastTrack[];
     currentTime: number;
     /** 时间轴总长（秒） */
     duration: number;
     playing: boolean;
-    selectedGroupId: string;
+    /** 选中的角色组（可多选）。空数组表示还没选过，界面按「无选中」显示。 */
+    selectedGroupIds: string[];
     onSeek: (time: number) => void;
     onTogglePlay: () => void;
     onSelectGroup: (groupId: string) => void;
@@ -52,6 +54,8 @@ export function CastTimeline({
     onRemoveKeyframe: (frameId: string) => void;
     onMoveKeyframe: (frameId: string, time: number) => void;
     onSetKeyframeEase: (frameId: string, ease: EaseName) => void;
+    /** 删掉当前时刻所有轨道的帧（「这一拍不要了」）。 */
+    onRemoveFrameAt: (time: number) => void;
 }) {
     const { t } = useTranslation();
     const trackRef = useRef<HTMLDivElement>(null);
@@ -102,6 +106,9 @@ export function CastTimeline({
     }, [dragFrame]);
 
     /** 悬停提示显示「实际生效」的曲线，而不是字段值 —— 缺省时字段是空的，但动画是有曲线的。 */
+    /** 当前时刻有哪些轨道有帧 —— 决定「删除这一拍」能不能点。 */
+    const framesHere = useMemo(() => tracks.flatMap((track) => track.keyframes.filter((frame) => Math.abs(frame.time - currentTime) <= 0.08)), [tracks, currentTime]);
+
     const frameTitle = (frames: CastKeyframe[], index: number) => {
         const frame = frames[index]!;
         const isLast = index === frames.length - 1;
@@ -126,6 +133,11 @@ export function CastTimeline({
                     <Button type="text" size="small" icon={<Plus className="size-3.5" />} onClick={onAddKeyframe} aria-label={t("truman.addKeyframe")}>
                         <span className="text-xs">{t("truman.addKeyframe")}</span>
                     </Button>
+                </Tooltip>
+                {/* 删「这一拍」而不是逐个点菱形：群戏里删一帧通常指所有角色在这一刻的记录，
+                    只删其中一条会留下半拍。没有帧时置灰，避免点了没反应。 */}
+                <Tooltip title={t("truman.removeFrameAt")}>
+                    <Button type="text" size="small" danger icon={<Trash2 className="size-3.5" />} disabled={!framesHere.length} onClick={() => onRemoveFrameAt(currentTime)} aria-label={t("truman.removeFrameAt")} />
                 </Tooltip>
 
                 {/* 缓动：选中关键帧后才出现。曲线属于「这一帧到下一帧」，末帧启用没有意义。 */}
@@ -154,21 +166,25 @@ export function CastTimeline({
                     这也是选中角色最可靠的入口 —— 人物在画面里只有几个小方块，
                     被前景建筑挡住时几乎点不到。 */}
                 <div className="flex w-[76px] shrink-0 flex-col gap-1 pt-[14px]">
-                    {tracks.map((track) => (
-                        <button
-                            key={track.groupId}
-                            type="button"
-                            onClick={() => onSelectGroup(track.groupId)}
-                            aria-pressed={track.groupId === selectedGroupId}
-                            title={track.label}
-                            className={cn(
-                                "h-5 cursor-pointer truncate rounded px-1.5 text-left text-[11px] transition",
-                                track.groupId === selectedGroupId ? "bg-stone-200/80 font-medium dark:bg-white/10" : "text-stone-500 hover:bg-stone-100 dark:text-stone-400 dark:hover:bg-white/5",
-                            )}
-                        >
-                            {track.label}
-                        </button>
-                    ))}
+                    {tracks.map((track) => {
+                        const checked = selectedGroupIds.includes(track.groupId);
+                        return (
+                            <button
+                                key={track.groupId}
+                                type="button"
+                                onClick={() => onSelectGroup(track.groupId)}
+                                aria-pressed={checked}
+                                // 多选时仍显示哪些轨道参与：「记录走位」会同时给它们打帧。
+                                title={checked ? `${track.label}（已选）` : track.label}
+                                className={cn(
+                                    "h-5 cursor-pointer truncate rounded px-1.5 text-left text-[11px] transition",
+                                    checked ? "bg-stone-200/80 font-medium dark:bg-white/10" : "text-stone-500 hover:bg-stone-100 dark:text-stone-400 dark:hover:bg-white/5",
+                                )}
+                            >
+                                {track.label}
+                            </button>
+                        );
+                    })}
                 </div>
 
                 <div className="min-w-0 flex-1">

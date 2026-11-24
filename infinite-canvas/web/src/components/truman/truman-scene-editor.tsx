@@ -9,9 +9,10 @@ import { CastTimeline } from "@/components/truman/cast-timeline";
 import { useTrumanHistory, type TrumanSnapshot } from "@/components/truman/use-truman-history";
 import { useTrumanStore, type TrumanScene } from "@/stores/use-truman-store";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { applyAnimation, castAnchor, castFacingOf, castGroups, moveKeyframe, movedCastGroups, removeKeyframe, seedTracks, setKeyframeEase, timelineDuration, upsertKeyframe } from "@/lib/truman/animation";
+import { applyAnimation, castAnchor, castFacingOf, castGroups, moveKeyframe, movedCastGroups, removeKeyframe, removeKeyframesAt, seedTracks, setKeyframeEase, timelineDuration, upsertKeyframe, upsertKeyframes } from "@/lib/truman/animation";
 import { PRIMITIVES, addCamera, addPrimitive, buildSceneFromPrompt, faceCastGroup, moveCastGroup, removeBlock, removeCamera, type BlockoutPrimitive } from "@/lib/truman/scene-builder";
 import { selectedBounds } from "@/lib/truman/pick";
+import type { CastFacing } from "@/lib/truman/cast-geometry";
 import { canRecordVideo, downloadBlob, recordBlockoutVideo } from "@/lib/truman/video-export";
 import type { BlockoutCamera } from "@/lib/truman/blockout";
 import { cn } from "@/lib/utils";
@@ -59,7 +60,17 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
     // 播放状态：时间点、是否在播、当前给哪个角色打关键帧。
     const [time, setTime] = useState(0);
     const [playing, setPlaying] = useState(false);
-    const [selectedGroupId, setSelectedGroupId] = useState("");
+    /**
+     * 选中的角色组（可多选）。
+     *
+     * 群戏里「所有人一起停下 / 一起开走」是常态，逐个点「记录走位」既慢
+     * 又容易漏掉一个 —— 漏掉的那个会在别人停住时继续走，剪出来才发现。
+     *
+     * 第一个元素是「主选中」：右侧选中面板、单角色操作都跟着它走。
+     * 这样多选不会把「我现在在改谁」这件事弄丢。
+     */
+    const [selectedGroupIds, setSelectedGroupIds] = useState<string[]>([]);
+    const selectedGroupId = selectedGroupIds[0] || "";
 
     useEffect(() => {
         if (!scene) return;
@@ -68,7 +79,7 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
         setSelectedBlockId("");
         setTime(0);
         setPlaying(false);
-        setSelectedGroupId(castGroups(scene.scene)[0]?.groupId || "");
+        setSelectedGroupIds([castGroups(scene.scene)[0]?.groupId || ""]);
     }, [scene?.id]);
 
     const camera = useMemo(() => scene?.scene.cameras.find((item) => item.id === activeCameraId) || scene?.scene.cameras[0], [scene, activeCameraId]);
@@ -145,30 +156,35 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
      * 因为画面读的是关键帧采样，而按钮改的是另一份数据。
      */
     const setCast = (action: "advance" | "back" | "left" | "right" | "turn") => {
-        const groupId = selectedGroupId || groups[0]?.groupId;
-        if (!groupId) return;
+        const targets = activeCastIds();
+        if (!targets.length) return;
         const delta = 40;
-        const base = animatedScene || scene.scene;
-        // 「转向」是**切换**朝向，不是「转到朝北」：调用 faceCastGroup 的默认参数
-        // 会每次都转到 ns，于是在 ns 上连点两次毫无反应。这里显式传反向。
-        const flipped: "ns" | "ew" = castFacingOf(base, groupId) === "ns" ? "ew" : "ns";
-        const moved =
-            action === "advance"
-                ? moveCastGroup(base, groupId, 0, -delta)
-                : action === "back"
-                  ? moveCastGroup(base, groupId, 0, delta)
-                  : action === "left"
-                    ? moveCastGroup(base, groupId, -delta, 0)
-                    : action === "right"
-                      ? moveCastGroup(base, groupId, delta, 0)
-                      : faceCastGroup(base, groupId, flipped === "ns" ? "north" : "east");
-        const anchor = castAnchor(moved, groupId);
-        if (!anchor) return;
-        // 朝向必须一起写进关键帧：渲染是按关键帧重新摆位的，
-        // 只存 x/y 的话「转向」的宽深变化会被覆盖率掉，点了纹丝不动。
-        const facing = castFacingOf(moved, groupId);
-        const nextTracks = upsertKeyframe(tracks.length ? tracks : seedTracks(scene.scene, []), groupId, time, anchor, { label: castLabel(groupId), facing });
-        updateScene(scene.id, { tracks: nextTracks });
+        let base = animatedScene || scene.scene;
+        const entries: Array<{ groupId: string; anchor: { x: number; y: number }; label: string; facing: CastFacing }> = [];
+        // 逐个角色在**同一份基准画面**上连续推进，最后一次性写回：
+        // 若每个角色都各自 updateScene，后一个会覆盖前一个的状态。
+        for (const groupId of targets) {
+            // 「转向」是**切换**朝向，不是「转到朝北」：调用 faceCastGroup 的默认参数
+            // 会每次都转到 ns，于是在 ns 上连点两次毫无反应。这里显式传反向。
+            const flipped: CastFacing = castFacingOf(base, groupId) === "ns" ? "ew" : "ns";
+            base =
+                action === "advance"
+                    ? moveCastGroup(base, groupId, 0, -delta)
+                    : action === "back"
+                      ? moveCastGroup(base, groupId, 0, delta)
+                      : action === "left"
+                        ? moveCastGroup(base, groupId, -delta, 0)
+                        : action === "right"
+                          ? moveCastGroup(base, groupId, delta, 0)
+                          : faceCastGroup(base, groupId, flipped === "ns" ? "north" : "east");
+            const anchor = castAnchor(base, groupId);
+            if (!anchor) continue;
+            // 朝向必须一起写进关键帧：渲染是按关键帧重新摆位的，
+            // 只存 x/y 的话「转向」的宽深变化会被覆盖率掉，点了纹丝不动。
+            entries.push({ groupId, anchor, label: castLabel(groupId), facing: castFacingOf(base, groupId) });
+        }
+        if (!entries.length) return;
+        updateScene(scene.id, { tracks: upsertKeyframes(tracks.length ? tracks : seedTracks(scene.scene, []), time, entries) });
     };
     const resetScene = () => {
         // 恢复成「按原描述重新生成」的状态：改坏了不必重建整个场景。
@@ -176,7 +192,7 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
         updateScene(scene.id, { scene: rebuilt, tracks: [], activeCameraId: rebuilt.cameras[0]?.id || "" });
         setActiveCameraId(rebuilt.cameras[0]?.id || "");
         setSelectedBlockId("");
-        setSelectedGroupId(castGroups(rebuilt)[0]?.groupId || "");
+        setSelectedGroupIds([castGroups(rebuilt)[0]?.groupId || ""]);
         setTime(0);
         setPlaying(false);
     };
@@ -196,20 +212,34 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
     const castLabel = (groupId: string) => groups.find((group) => group.groupId === groupId)?.label || groupId;
 
     /**
+     * 当前要操作的角色组。
+     *
+     * 多选为空时退到第一个角色：用户可能还没点过角色就按了「向前」，
+     * 这时什么都不做会让人以为按钮坏了。选过一个就只作用于选区。
+     */
+    const activeCastIds = () => {
+        const picked = selectedGroupIds.filter((id) => groups.some((group) => group.groupId === id));
+        return picked.length ? picked : groups[0]?.groupId ? [groups[0].groupId] : [];
+    };
+
+    /**
      * 「记录走位」按钮：把当前时刻的角色站位写成关键帧。
      *
      * 场景里还没有任何关键帧时先「播种」：给每个角色补一条 t=0 的起始帧，
      * 否则第一条关键帧落在 t=3s 会让角色在 0–3s 一直停在终点，看起来像瞬移。
      */
     const addKeyframeAtCursor = () => {
-        const groupId = selectedGroupId || groups[0]?.groupId;
-        if (!groupId) return;
         const shown = animatedScene || scene.scene;
-        const anchor = castAnchor(shown, groupId);
-        if (!anchor) return;
-        const base = tracks.length ? tracks : seedTracks(scene.scene, []);
+        // 一次把所有选中角色都记下来：群戏里漏掉一个，它就会在别人停住时继续走。
+        const entries = activeCastIds()
+            .map((groupId) => {
+                const anchor = castAnchor(shown, groupId);
+                return anchor ? { groupId, anchor, label: castLabel(groupId), facing: castFacingOf(shown, groupId) } : null;
+            })
+            .filter((entry): entry is { groupId: string; anchor: { x: number; y: number }; label: string; facing: CastFacing } => Boolean(entry));
+        if (!entries.length) return;
         // 记的是「画面当前显示的位置与朝向」，所以取采样后的值，而不是基准场景的。
-        updateScene(scene.id, { tracks: upsertKeyframe(base, groupId, time, anchor, { label: castLabel(groupId), facing: castFacingOf(shown, groupId) }) });
+        updateScene(scene.id, { tracks: upsertKeyframes(tracks.length ? tracks : seedTracks(scene.scene, []), time, entries) });
     };
 
     /**
@@ -404,14 +434,17 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
                         currentTime={time}
                         duration={timeline}
                         playing={playing}
-                        selectedGroupId={selectedGroupId}
+                        selectedGroupIds={selectedGroupIds}
                         onSeek={setTime}
                         onTogglePlay={() => setPlaying((value) => !value)}
-                        onSelectGroup={setSelectedGroupId}
+                        // 时间轴上的轨道名点击是「单选」语义：点名字就是「我要改这一个」。
+                        // 想多选去右侧角色区按 Shift 点。
+                        onSelectGroup={(groupId) => setSelectedGroupIds([groupId])}
                         onAddKeyframe={addKeyframeAtCursor}
                         onRemoveKeyframe={(frameId) => updateScene(scene.id, { tracks: removeKeyframe(tracks, frameId) })}
                         onMoveKeyframe={(frameId, nextTime) => updateScene(scene.id, { tracks: moveKeyframe(tracks, frameId, nextTime) })}
                         onSetKeyframeEase={(frameId, ease) => updateScene(scene.id, { tracks: setKeyframeEase(tracks, frameId, ease) })}
+                        onRemoveFrameAt={(at) => updateScene(scene.id, { tracks: removeKeyframesAt(tracks, at) })}
                     />
                 </div>
 
@@ -517,28 +550,43 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
                         <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-400">{t("truman.cast")}</h3>
                         {groups.length ? (
                             <div className="flex flex-wrap gap-1.5">
-                                {groups.map((group) => (
-                                    <button
-                                        key={group.groupId}
-                                        type="button"
-                                        onClick={() => {
-                                            // 同时选中角色组和它的一个方块：组用于打关键帧，
-                                            // 方块用于右侧「选中物件」面板显示坐标。
-                                            setSelectedGroupId(group.groupId);
-                                            const member = scene.scene.blocks.find((item) => item.groupId === group.groupId && item.part === "torso") || scene.scene.blocks.find((item) => item.groupId === group.groupId);
-                                            setSelectedBlockId(member?.id || "");
-                                        }}
-                                        aria-pressed={group.groupId === selectedGroupId}
-                                        className={cn(
-                                            "cursor-pointer rounded-lg border px-2 py-1 text-xs transition",
-                                            group.groupId === selectedGroupId
-                                                ? "border-stone-400 bg-stone-200/70 font-medium dark:border-stone-500 dark:bg-white/10"
-                                                : "border-stone-200 bg-white/60 text-stone-600 hover:border-stone-300 dark:border-stone-700 dark:bg-white/5 dark:text-stone-300",
-                                        )}
-                                    >
-                                        {group.label}
-                                    </button>
-                                ))}
+                                {groups.map((group) => {
+                                    const checked = selectedGroupIds.includes(group.groupId);
+                                    return (
+                                        <button
+                                            key={group.groupId}
+                                            type="button"
+                                            onClick={(event) => {
+                                                // 按住 Shift / Cmd / Ctrl 点 = 加选或取消，否则单选。
+                                                // 用按修饰键而不是「点一下就切换」：群戏里最常做的
+                                                // 还是「切到某个角色」，变成多选后想切回去要多点一次。
+                                                const additive = event.shiftKey || event.metaKey || event.ctrlKey;
+                                                setSelectedGroupIds((current) => {
+                                                    if (!additive) return [group.groupId];
+                                                    const without = current.filter((id) => id !== group.groupId);
+                                                    // 取消最后一个会变成空选区，那样「向前」等按钮就没目标了 ——
+                                                    // 允许清空更符合「我要只选别人」的预期，退回由 activeCastIds 兜底。
+                                                    return without.length === current.length ? [...current, group.groupId] : without;
+                                                });
+                                                // 同时选中角色组和它的一个方块：组用于打关键帧，
+                                                // 方块用于右侧「选中物件」面板显示坐标。
+                                                const member = scene.scene.blocks.find((item) => item.groupId === group.groupId && item.part === "torso") || scene.scene.blocks.find((item) => item.groupId === group.groupId);
+                                                setSelectedBlockId(member?.id || "");
+                                            }}
+                                            aria-pressed={checked}
+                                            // 多选状态用 title 说清楚怎么加选，否则用户不会发现。
+                                            title={checked ? `${group.label}（已选，Shift 点击可加选）` : `${group.label}（Shift 点击可加选）`}
+                                            className={cn(
+                                                "cursor-pointer rounded-lg border px-2 py-1 text-xs transition",
+                                                checked
+                                                    ? "border-stone-400 bg-stone-200/70 font-medium dark:border-stone-500 dark:bg-white/10"
+                                                    : "border-stone-200 bg-white/60 text-stone-600 hover:border-stone-300 dark:border-stone-700 dark:bg-white/5 dark:text-stone-300",
+                                            )}
+                                        >
+                                            {group.label}
+                                        </button>
+                                    );
+                                })}
                             </div>
                         ) : (
                             <p className="text-[11px] leading-5 text-stone-400">{t("truman.noCast")}</p>

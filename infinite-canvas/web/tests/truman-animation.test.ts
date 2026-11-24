@@ -9,9 +9,11 @@ import {
     DEFAULT_EASE,
     EASES,
     easeProgress,
+    keyframesAt,
     moveKeyframe,
     movedCastGroups,
     removeKeyframe,
+    removeKeyframesAt,
     resolveEase,
     sampleTracks,
     seedTracks,
@@ -21,6 +23,7 @@ import {
     trackCurvePaths,
     trackDuration,
     upsertKeyframe,
+    upsertKeyframes,
     type CastKeyframe,
     type CastTrack,
     type EaseName,
@@ -702,4 +705,102 @@ test("曲线 y 单调向上（进度不倒退）", () => {
             expect(points[index]![1]).toBeLessThanOrEqual(points[index - 1]![1] + 1e-6);
         }
     }
+});
+
+// ── 多角色同轨编辑 ──
+// 群戏里「所有人一起停 / 一起走」是常态。逐个角色打帧既慢又容易漏，
+// 漏掉的那个会在别人停住时继续往前走，剪出来才发现。
+
+test("upsertKeyframes 一次给多个角色打同一时刻的帧", () => {
+    const a = castAnchor(scene, "cast-0")!;
+    const b = castAnchor(scene, "cast-1")!;
+    const tracks = upsertKeyframes([], 2, [
+        { groupId: "cast-0", anchor: a, label: "角色 1", facing: "ns" },
+        { groupId: "cast-1", anchor: b, label: "角色 2", facing: "ew" },
+    ]);
+    expect(tracks.length).toBe(2);
+    for (const track of tracks) {
+        expect(track.keyframes.length).toBe(1);
+        expect(track.keyframes[0]!.time).toBe(2);
+    }
+    // 各自的标签与朝向不能串
+    expect(tracks.find((track) => track.groupId === "cast-0")!.label).toBe("角色 1");
+    expect(tracks.find((track) => track.groupId === "cast-0")!.keyframes[0]!.facing).toBe("ns");
+    expect(tracks.find((track) => track.groupId === "cast-1")!.keyframes[0]!.facing).toBe("ew");
+});
+
+test("upsertKeyframes 复用 upsert 的覆盖语义：同一时刻不叠加", () => {
+    const a = castAnchor(scene, "cast-0")!;
+    let tracks = upsertKeyframes([], 1, [{ groupId: "cast-0", anchor: a }]);
+    expect(tracks[0]!.keyframes.length).toBe(1);
+    // 1.05 在容差内，应覆盖而不是新增
+    tracks = upsertKeyframes(tracks, 1.05, [{ groupId: "cast-0", anchor: { x: a.x + 30, y: a.y } }]);
+    expect(tracks[0]!.keyframes.length).toBe(1);
+    expect(tracks[0]!.keyframes[0]!.x).toBeCloseTo(a.x + 30, 5);
+});
+
+test("upsertKeyframes 空列表是空操作", () => {
+    const tracks = upsertKeyframes([], 1, []);
+    expect(tracks).toEqual([]);
+});
+
+test("removeKeyframesAt 删掉该时刻所有轨道的帧", () => {
+    const a = castAnchor(scene, "cast-0")!;
+    const b = castAnchor(scene, "cast-1")!;
+    let tracks = upsertKeyframes([], 0, [
+        { groupId: "cast-0", anchor: a },
+        { groupId: "cast-1", anchor: b },
+    ]);
+    tracks = upsertKeyframes(tracks, 2, [
+        { groupId: "cast-0", anchor: { x: a.x + 100, y: a.y } },
+        { groupId: "cast-1", anchor: { x: b.x + 100, y: b.y } },
+    ]);
+    expect(tracks.every((track) => track.keyframes.length === 2)).toBe(true);
+    // 删掉 2 秒那一拍：两条轨道各剩 t=0 一帧
+    const after = removeKeyframesAt(tracks, 2);
+    expect(after.length).toBe(2);
+    expect(after.every((track) => track.keyframes.length === 1)).toBe(true);
+    expect(after.every((track) => track.keyframes[0]!.time === 0)).toBe(true);
+});
+
+test("removeKeyframesAt 删空后轨道消失（不留空轨道）", () => {
+    const a = castAnchor(scene, "cast-0")!;
+    const tracks = upsertKeyframes([], 1, [{ groupId: "cast-0", anchor: a }]);
+    expect(removeKeyframesAt(tracks, 1)).toEqual([]);
+});
+
+test("keyframesAt 报出该时刻所有轨道的帧", () => {
+    const a = castAnchor(scene, "cast-0")!;
+    const b = castAnchor(scene, "cast-1")!;
+    const tracks = upsertKeyframes([], 3, [
+        { groupId: "cast-0", anchor: a },
+        { groupId: "cast-1", anchor: b },
+    ]);
+    const hit = keyframesAt(tracks, 3);
+    expect(hit.length).toBe(2);
+    expect(hit.map((item) => item.groupId).sort()).toEqual(["cast-0", "cast-1"]);
+    // 容差内也算命中
+    expect(keyframesAt(tracks, 3.05).length).toBe(2);
+    // 差得远就不算
+    expect(keyframesAt(tracks, 4).length).toBe(0);
+});
+
+test("多角色同刻打帧后，各自按自己的轨道独立运动", () => {
+    const a = castAnchor(scene, "cast-0")!;
+    const b = castAnchor(scene, "cast-1")!;
+    // t=0 都在原位
+    let tracks = upsertKeyframes([], 0, [
+        { groupId: "cast-0", anchor: a },
+        { groupId: "cast-1", anchor: b },
+    ]);
+    // t=2 只有 cast-0 往右走，cast-1 停住
+    tracks = upsertKeyframes(tracks, 2, [{ groupId: "cast-0", anchor: { x: a.x + 100, y: a.y } }]);
+    const mid = applyAnimation(scene, tracks, 1);
+    const anchorOf = (source: typeof scene, groupId: string) => castAnchor(source, groupId)!;
+    // cast-0 走了一半
+    expect(anchorOf(mid, "cast-0").x).toBeGreaterThan(a.x + 10);
+    expect(anchorOf(mid, "cast-0").x).toBeLessThan(a.x + 100);
+    // cast-1 只有一帧，全程停在原位
+    expect(anchorOf(mid, "cast-1").x).toBeCloseTo(b.x, 5);
+    expect(anchorOf(mid, "cast-1").y).toBeCloseTo(b.y, 5);
 });
