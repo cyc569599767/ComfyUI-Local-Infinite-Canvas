@@ -6,10 +6,10 @@ import { AppSidebar } from "@/components/layout/app-sidebar";
 import { AppTopNav } from "@/components/layout/app-top-nav";
 
 /**
- * 侧栏只服务「工作台」这条主线：首页、画布库、画布编辑器、资产页。
+ * 侧栏只服务「工作台」这条主线：首页、画布库、画布编辑器、白模预演、资产页。
  * 生图 / 视频 / 提示词库 / 配置仍走顶栏，避免两条导航同时列同一批入口。
  */
-const SIDEBAR_ROUTE = /^\/$|^\/canvas(\/|$)|^\/assets(\/|$)/;
+const SIDEBAR_ROUTE = /^\/$|^\/canvas(\/|$)|^\/truman(\/|$)|^\/assets(\/|$)/;
 
 export default function UserLayout({ children }: { children: ReactNode }) {
     const { pathname } = useLocation();

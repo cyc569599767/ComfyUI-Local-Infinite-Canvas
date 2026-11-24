@@ -1,0 +1,293 @@
+import { ArrowLeft, Camera, Download, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { Button, Input, Select, Slider, Tooltip } from "antd";
+import { useEffect, useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+
+import { BlockoutSvg } from "@/components/truman/blockout-svg";
+import { useTrumanStore, type TrumanScene } from "@/stores/use-truman-store";
+import { useThemeStore } from "@/stores/use-theme-store";
+import { moveCast, faceCast } from "@/lib/truman/scene-builder";
+import type { BlockoutCamera } from "@/lib/truman/blockout";
+import { cn } from "@/lib/utils";
+
+const ASPECTS = ["16:9", "9:16", "2.39:1", "1.85:1", "4:3"];
+const DURATIONS = ["auto", "5", "10", "15"];
+
+/**
+ * 场景编辑器：左边是镜头预览，右边是机位与走位控制。
+ *
+ * 原版 Toonflow 是弹出一个远程插件渲染的三维编辑器；本项目改成
+ * 「二维白模 + 参数化机位」：镜头全部是数据（方位角/俯仰/距离/焦距），
+ * 滑块一动就重算投影，没有任何 3D 运行时开销，也方便导出成图。
+ */
+export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack: () => void }) {
+    const { t } = useTranslation();
+    const theme = useThemeStore((state) => state.theme);
+    const accent = theme === "dark" ? "#a5b4fc" : "#4f46e5";
+    const scenes = useTrumanStore((state) => state.scenes);
+    const updateScene = useTrumanStore((state) => state.updateScene);
+    const scene = scenes.find((item) => item.id === sceneId);
+    const [aspect, setAspect] = useState(scene?.aspect || "16:9");
+    const [activeCameraId, setActiveCameraId] = useState(scene?.activeCameraId || scene?.scene.cameras[0]?.id || "");
+    const [exporting, setExporting] = useState(false);
+
+    useEffect(() => {
+        if (!scene) return;
+        setAspect(scene.aspect);
+        setActiveCameraId(scene.activeCameraId || scene.scene.cameras[0]?.id || "");
+    }, [scene?.id]);
+
+    const camera = useMemo(() => scene?.scene.cameras.find((item) => item.id === activeCameraId) || scene?.scene.cameras[0], [scene, activeCameraId]);
+
+    if (!scene || !camera) {
+        return (
+            <div className="grid h-full place-items-center text-sm text-stone-500">
+                <div className="flex flex-col items-center gap-3">
+                    <span>{t("truman.sceneMissing")}</span>
+                    <Button onClick={onBack}>{t("truman.backToLibrary")}</Button>
+                </div>
+            </div>
+        );
+    }
+
+    const patchCamera = (patch: Partial<BlockoutCamera>) => {
+        updateScene(scene.id, { scene: { ...scene.scene, cameras: scene.scene.cameras.map((item) => (item.id === camera.id ? { ...item, ...patch } : item)) } });
+    };
+    const setCast = (action: "advance" | "back" | "left" | "right" | "turn") => {
+        const delta = 40;
+        const next =
+            action === "advance"
+                ? moveCast(scene.scene, 0, -delta)
+                : action === "back"
+                  ? moveCast(scene.scene, 0, delta)
+                  : action === "left"
+                    ? moveCast(scene.scene, -delta, 0)
+                    : action === "right"
+                      ? moveCast(scene.scene, delta, 0)
+                      : faceCast(scene.scene, 0, "north");
+        updateScene(scene.id, { scene: next });
+    };
+    const resetScene = () => {
+        // 恢复成「按原描述重新生成」的状态：用户改坏了不必重建场景。
+        import("@/lib/truman/scene-builder").then(({ buildSceneFromPrompt }) => {
+            const { scene: rebuilt } = buildSceneFromPrompt(scene.prompt || scene.title);
+            updateScene(scene.id, { scene: rebuilt, activeCameraId: rebuilt.cameras[0]?.id || "" });
+            setActiveCameraId(rebuilt.cameras[0]?.id || "");
+        });
+    };
+
+    /** 导出当前机位的 PNG：SVG 序列化后画到 canvas，再 toBlob 下载。 */
+    const exportFrame = async () => {
+        setExporting(true);
+        try {
+            const svg = document.querySelector<SVGSVGElement>(`[data-blockout-frame="${scene.id}"] svg`);
+            if (!svg) return;
+            const clone = svg.cloneNode(true) as SVGSVGElement;
+            const { width, height } = svg.viewBox.baseVal;
+            clone.setAttribute("width", String(width * 4));
+            clone.setAttribute("height", String(height * 4));
+            clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+            // 纯白底：白模导出给别人看时不该带透明通道。
+            const background = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+            background.setAttribute("width", "100%");
+            background.setAttribute("height", "100%");
+            background.setAttribute("fill", theme === "dark" ? "#181715" : "#f4f2ed");
+            clone.insertBefore(background, clone.firstChild);
+            const blob = new Blob([new XMLSerializer().serializeToString(clone)], { type: "image/svg+xml;charset=utf-8" });
+            const url = URL.createObjectURL(blob);
+            const image = new Image();
+            image.src = url;
+            await image.decode();
+            const canvas = document.createElement("canvas");
+            canvas.width = width * 4;
+            canvas.height = height * 4;
+            const context = canvas.getContext("2d");
+            if (!context) return;
+            context.drawImage(image, 0, 0, canvas.width, canvas.height);
+            URL.revokeObjectURL(url);
+            const pngUrl = canvas.toDataURL("image/png");
+            const link = document.createElement("a");
+            link.href = pngUrl;
+            link.download = `${scene.title}-${camera.name}.png`;
+            link.click();
+        } finally {
+            setExporting(false);
+        }
+    };
+
+    return (
+        <div className="flex h-full min-h-0 flex-col overflow-hidden">
+            <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-stone-200 px-6 py-3 dark:border-stone-800">
+                <div className="flex min-w-0 items-center gap-3">
+                    <Button type="text" size="small" icon={<ArrowLeft className="size-4" />} onClick={onBack} aria-label={t("truman.backToLibrary")} />
+                    <Input
+                        value={scene.title}
+                        onChange={(event) => updateScene(scene.id, { title: event.target.value })}
+                        variant="borderless"
+                        className="max-w-[280px] !text-base !font-semibold"
+                        aria-label={t("truman.sceneName")}
+                    />
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                    <Select
+                        value={aspect}
+                        onChange={(value) => {
+                            setAspect(value);
+                            updateScene(scene.id, { aspect: value });
+                        }}
+                        options={ASPECTS.map((value) => ({ value, label: value }))}
+                        className="min-w-[92px]"
+                        aria-label={t("truman.aspect")}
+                    />
+                    <Tooltip title={t("truman.resetScene")}>
+                        <Button icon={<RotateCcw className="size-4" />} onClick={resetScene}>
+                            {t("truman.resetScene")}
+                        </Button>
+                    </Tooltip>
+                    <Button type="primary" icon={<Download className="size-4" />} loading={exporting} onClick={() => void exportFrame()}>
+                        {t("truman.exportFrame")}
+                    </Button>
+                </div>
+            </header>
+
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
+                <div className="flex min-h-0 min-w-0 flex-1 items-center justify-center bg-stone-100 p-6 dark:bg-black/30" data-blockout-frame={scene.id}>
+                    <div
+                        className="max-h-full w-full max-w-4xl overflow-hidden rounded-xl border border-stone-300 bg-gradient-to-b from-stone-200 to-stone-50 shadow-inner dark:border-stone-700 dark:from-stone-900 dark:to-stone-800"
+                        style={{ aspectRatio: aspect.replace(":", " / ") }}
+                    >
+                        <BlockoutSvg
+                            scene={scene.scene}
+                            camera={camera}
+                            aspect={aspect}
+                            accent={accent}
+                            ariaLabel={`${scene.title} ${camera.name}`}
+                            className="size-full text-stone-500 dark:text-stone-400"
+                        />
+                    </div>
+                </div>
+
+                <aside className="flex w-full shrink-0 flex-col gap-5 overflow-y-auto border-t border-stone-200 p-5 lg:w-[320px] lg:border-l lg:border-t-0 dark:border-stone-800">
+                    <section>
+                        <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-stone-400">{t("truman.cameras")}</h3>
+                        <div className="flex flex-col gap-1">
+                            {scene.scene.cameras.map((item) => (
+                                <button
+                                    key={item.id}
+                                    type="button"
+                                    onClick={() => {
+                                        setActiveCameraId(item.id);
+                                        updateScene(scene.id, { activeCameraId: item.id });
+                                    }}
+                                    aria-pressed={item.id === camera.id}
+                                    className={cn(
+                                        "flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm transition",
+                                        item.id === camera.id ? "bg-stone-200/70 font-medium dark:bg-white/10" : "text-stone-600 hover:bg-stone-100 dark:text-stone-400 dark:hover:bg-white/5",
+                                    )}
+                                >
+                                    <Camera className="size-3.5 shrink-0 opacity-60" />
+                                    <span className="truncate">{item.name}</span>
+                                </button>
+                            ))}
+                        </div>
+                    </section>
+
+                    <section className="flex flex-col gap-3">
+                        <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-400">{t("truman.cameraParams")}</h3>
+                        <CameraSlider label={t("truman.azimuth")} value={camera.azimuth} min={0} max={360} step={1} onChange={(value) => patchCamera({ azimuth: value })} hint={`${camera.azimuth}°`} />
+                        <CameraSlider label={t("truman.elevation")} value={camera.elevation} min={-40} max={89} step={1} onChange={(value) => patchCamera({ elevation: value })} hint={`${camera.elevation}°`} />
+                        <CameraSlider label={t("truman.distance")} value={camera.distance} min={40} max={1400} step={10} onChange={(value) => patchCamera({ distance: value })} hint={`${camera.distance}`} />
+                        <CameraSlider label={t("truman.focal")} value={camera.focal} min={0.8} max={3} step={0.1} onChange={(value) => patchCamera({ focal: value })} hint={`${camera.focal.toFixed(1)}x`} />
+                    </section>
+
+                    <section className="flex flex-col gap-2">
+                        <h3 className="text-xs font-semibold uppercase tracking-wider text-stone-400">{t("truman.blocking")}</h3>
+                        <div className="grid grid-cols-2 gap-2">
+                            {/* 不用 antd Button：两字中文会被它自动插空格，显示成「向 前」。 */}
+                            {[
+                                { key: "advance", label: t("truman.moveForward") },
+                                { key: "back", label: t("truman.moveBack") },
+                                { key: "left", label: t("truman.moveLeft") },
+                                { key: "right", label: t("truman.moveRight") },
+                            ].map((item) => (
+                                <button
+                                    key={item.key}
+                                    type="button"
+                                    onClick={() => setCast(item.key as "advance" | "back" | "left" | "right")}
+                                    className="cursor-pointer rounded-lg border border-stone-200 bg-white/60 py-1.5 text-sm text-stone-600 transition hover:border-stone-300 hover:bg-stone-50 dark:border-stone-700 dark:bg-white/5 dark:text-stone-300 dark:hover:bg-white/10"
+                                >
+                                    {item.label}
+                                </button>
+                            ))}
+                            <button
+                                type="button"
+                                onClick={() => setCast("turn")}
+                                className="col-span-2 cursor-pointer rounded-lg border border-stone-200 bg-white/60 py-1.5 text-sm text-stone-600 transition hover:border-stone-300 hover:bg-stone-50 dark:border-stone-700 dark:bg-white/5 dark:text-stone-300 dark:hover:bg-white/10"
+                            >
+                                {t("truman.turnAround")}
+                            </button>
+                        </div>
+                        <p className="text-[11px] leading-5 text-stone-400">{t("truman.blockingHint")}</p>
+                    </section>
+
+                    <section className="flex items-center justify-between gap-2 border-t border-stone-200 pt-4 dark:border-stone-800">
+                        <span className="text-xs text-stone-400">{t("truman.duration")}</span>
+                        <Select
+                            size="small"
+                            value={scene.duration}
+                            onChange={(value) => updateScene(scene.id, { duration: value })}
+                            options={DURATIONS.map((value) => ({ value, label: value === "auto" ? t("truman.autoDuration") : `${value}s` }))}
+                            className="min-w-[96px]"
+                        />
+                    </section>
+                </aside>
+            </div>
+        </div>
+    );
+}
+
+function CameraSlider({ label, value, min, max, step, onChange, hint }: { label: string; value: number; min: number; max: number; step: number; onChange: (value: number) => void; hint: string }) {
+    return (
+        <label className="flex flex-col gap-1">
+            <span className="flex items-center justify-between text-xs text-stone-500 dark:text-stone-400">
+                <span>{label}</span>
+                <span className="tabular-nums">{hint}</span>
+            </span>
+            <Slider value={value} min={min} max={max} step={step} onChange={onChange} tooltip={{ open: false }} />
+        </label>
+    );
+}
+
+/** 场景卡片：缩略图用第一台机位渲染，标题下面标方块/机位数量。 */
+export function TrumanSceneCard({ scene, onOpen, onDelete, onDuplicate }: { scene: TrumanScene; onOpen: () => void; onDelete: () => void; onDuplicate: () => void }) {
+    const { t } = useTranslation();
+    const theme = useThemeStore((state) => state.theme);
+    const accent = theme === "dark" ? "#a5b4fc" : "#4f46e5";
+    const camera = scene.scene.cameras.find((item) => item.id === scene.activeCameraId) || scene.scene.cameras[0];
+
+    return (
+        <article className="group relative flex flex-col overflow-hidden rounded-2xl border border-stone-200 bg-white/60 transition hover:border-stone-300 dark:border-stone-800 dark:bg-white/[.03] dark:hover:border-stone-700">
+            <button type="button" onClick={onOpen} className="relative block w-full cursor-pointer overflow-hidden" style={{ aspectRatio: "16 / 10" }} aria-label={t("truman.openScene", { name: scene.title })}>
+                {camera ? (
+                    <BlockoutSvg scene={scene.scene} camera={camera} aspect={scene.aspect} accent={accent} className="size-full bg-gradient-to-b from-stone-200 to-stone-50 text-stone-400 dark:from-stone-900 dark:to-stone-800 dark:text-stone-500" />
+                ) : (
+                    <span className="grid size-full place-items-center text-sm text-stone-400">{t("truman.noCamera")}</span>
+                )}
+            </button>
+            <div className="flex items-center justify-between gap-2 border-t border-stone-200 px-3 py-2 dark:border-stone-800">
+                <div className="min-w-0">
+                    <p className="truncate text-sm font-medium">{scene.title}</p>
+                    <p className="truncate text-[11px] text-stone-400">{t("truman.sceneStats", { blocks: scene.scene.blocks.length, cameras: scene.scene.cameras.length })}</p>
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
+                    <Tooltip title={t("truman.duplicate")}>
+                        <Button type="text" size="small" shape="circle" icon={<Plus className="size-3.5" />} onClick={onDuplicate} aria-label={t("truman.duplicate")} />
+                    </Tooltip>
+                    <Tooltip title={t("common.delete")}>
+                        <Button type="text" size="small" shape="circle" danger icon={<Trash2 className="size-3.5" />} onClick={onDelete} aria-label={t("common.delete")} />
+                    </Tooltip>
+                </div>
+            </div>
+        </article>
+    );
+}

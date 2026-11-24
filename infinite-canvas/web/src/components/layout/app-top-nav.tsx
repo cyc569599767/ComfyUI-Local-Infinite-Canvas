@@ -24,9 +24,9 @@ export function AppTopNav() {
     const connectAgent = useAgentStore((state) => state.connectAgent);
     const togglePanel = useAgentStore((state) => state.togglePanel);
     const panelOpen = useAgentStore((state) => state.panelOpen);
-    // 首页自带左侧导航（首页 / 我的画布 / 我的资产，非本地模式还有生图、视频、提示词库），
-    // 顶栏再挂一遍是重复入口，所以首页直接隐藏；画布工作区同样占满全屏。
-    const hideHeader = pathname === "/" || /^\/canvas\/[^/]+/.test(pathname);
+    // 首页自带左侧导航（首页 / 我的画布 / 白模预演 / 我的资产），顶栏再挂一遍是重复入口；
+    // 画布工作区与白模预演都占满内容区，也不需要顶栏。
+    const hideHeader = pathname === "/" || /^\/canvas\/[^/]+/.test(pathname) || pathname.startsWith("/truman");
     const slug = pathname.split("/").filter(Boolean)[0];
     const visibleTools = LOCAL_ONLY ? navigationTools.filter((tool) => !["prompts", "image", "video"].includes(tool.slug)) : navigationTools;
     const activeToolSlug = visibleTools.some((tool) => tool.slug === slug) ? (slug as NavigationToolSlug) : undefined;

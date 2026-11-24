@@ -9,6 +9,7 @@ import HomePage from "@/pages/home";
 import ImagePage from "@/pages/image";
 import NotFound from "@/pages/not-found";
 import PromptsPage from "@/pages/prompts";
+import TrumanMapPage from "@/pages/truman";
 import VideoPage from "@/pages/video";
 
 /**
@@ -39,6 +40,7 @@ export const router = createBrowserRouter([
             { path: "/prompts", element: LOCAL_ONLY ? <NotFound /> : <PromptsPage /> },
             { path: "/canvas", element: <HomeSectionRedirect section="canvas" /> },
             { path: "/canvas/:id", element: <CanvasProjectPage /> },
+            { path: "/truman", element: <TrumanMapPage /> },
             { path: "/config", element: <ConfigPage /> },
         ],
     },

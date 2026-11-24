@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Image as ImageIcon, LayoutGrid, Maximize2, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { Boxes, Image as ImageIcon, LayoutGrid, Maximize2, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 
@@ -10,10 +10,11 @@ import { cn } from "@/lib/utils";
 
 type SidebarItem = { to: string; labelKey: string; icon: typeof LayoutGrid };
 
-/** 主入口三项。顺序固定：首页 → 我的画布 → 我的资产。 */
+/** 主入口。顺序固定：首页 → 我的画布 → 白模预演 → 我的资产。 */
 const PRIMARY_ITEMS: SidebarItem[] = [
     { to: "/", labelKey: "home.sections.home", icon: LayoutGrid },
     { to: "/canvas", labelKey: "home.sections.canvas", icon: Maximize2 },
+    { to: "/truman", labelKey: "home.sections.truman", icon: Boxes },
     { to: "/assets", labelKey: "home.sections.assets", icon: ImageIcon },
 ];
 
@@ -31,6 +32,7 @@ const TOOL_ITEMS: SidebarItem[] = LOCAL_ONLY
  */
 function activeItemOf(pathname: string, section: string | null) {
     if (pathname.startsWith("/canvas")) return "/canvas";
+    if (pathname.startsWith("/truman")) return "/truman";
     if (pathname.startsWith("/assets")) return "/assets";
     if (pathname === "/") return section === "canvas" || section === "assets" ? `/${section}` : "/";
     return pathname;
@@ -51,7 +53,8 @@ export function AppSidebar() {
     const active = activeItemOf(pathname, new URLSearchParams(search).get("section"));
     // AppTopNav 在首页隐藏（入口都在侧栏），所以首页底部这排图标是唯一入口，必须保留。
     // 画布编辑器里 CanvasTopBar 自带一整套同样的操作，再来一份就是同一行图标出现两次。
-    const showFooterActions = !/^\/canvas\/[^/]+/.test(pathname);
+    // 白模预演也自带顶栏那排（返回、导出、比例），同样跳过。
+    const showFooterActions = !/^\/canvas\/[^/]+/.test(pathname) && !pathname.startsWith("/truman");
 
     // 窗口窄到放不下 240px 时自动收起，避免内容区被挤到无法操作。
     useEffect(() => {
