@@ -1,4 +1,4 @@
-import { ArrowLeft, Camera, Download, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { ArrowLeft, Camera, Clapperboard, Download, Plus, Redo2, RotateCcw, Trash2, Undo2 } from "lucide-react";
 import { Button, Input, Select, Slider, Tooltip } from "antd";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -6,16 +6,20 @@ import { useTranslation } from "react-i18next";
 import { BlockoutCanvas } from "@/components/truman/blockout-canvas";
 import { BlockoutSvg } from "@/components/truman/blockout-svg";
 import { CastTimeline } from "@/components/truman/cast-timeline";
+import { useTrumanHistory, type TrumanSnapshot } from "@/components/truman/use-truman-history";
 import { useTrumanStore, type TrumanScene } from "@/stores/use-truman-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { applyAnimation, castAnchor, castGroups, moveKeyframe, movedCastGroups, removeKeyframe, seedTracks, setKeyframeEase, timelineDuration, upsertKeyframe } from "@/lib/truman/animation";
 import { PRIMITIVES, addCamera, addPrimitive, buildSceneFromPrompt, faceCastGroup, moveCastGroup, removeBlock, removeCamera, type BlockoutPrimitive } from "@/lib/truman/scene-builder";
 import { selectedBounds } from "@/lib/truman/pick";
+import { canRecordVideo, downloadBlob, recordBlockoutVideo } from "@/lib/truman/video-export";
 import type { BlockoutCamera } from "@/lib/truman/blockout";
 import { cn } from "@/lib/utils";
 
 const ASPECTS = ["16:9", "9:16", "2.39:1", "1.85:1", "4:3"];
 const DURATIONS = ["auto", "5", "10", "15"];
+/** 场景尚未加载时给历史栈用的占位快照；永远等于初始值，不会记出历史。 */
+const EMPTY_SNAPSHOT: TrumanSnapshot = { scene: { blocks: [], cameras: [] }, tracks: [] };
 const PRIMITIVE_LABEL_KEYS: Record<BlockoutPrimitive, string> = {
     building: "truman.primBuilding",
     wall: "truman.primWall",
@@ -50,6 +54,8 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
     const [activeCameraId, setActiveCameraId] = useState(scene?.activeCameraId || scene?.scene.cameras[0]?.id || "");
     const [selectedBlockId, setSelectedBlockId] = useState("");
     const [exporting, setExporting] = useState(false);
+    // 视频导出：进度 0..1，null 表示没在录。
+    const [videoProgress, setVideoProgress] = useState<number | null>(null);
     // 播放状态：时间点、是否在播、当前给哪个角色打关键帧。
     const [time, setTime] = useState(0);
     const [playing, setPlaying] = useState(false);
@@ -73,6 +79,24 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
     // 画面按当前时间采样后再渲染：暂停时就是一张静帧，播放时逐帧前进。
     const animatedScene = useMemo(() => (scene ? applyAnimation(scene.scene, tracks, time) : null), [scene, tracks, time]);
     const timeline = useMemo(() => timelineDuration(tracks, scene?.duration || "auto"), [tracks, scene?.duration]);
+
+    /**
+     * 撤销 / 重做。
+     *
+     * 只把「场景 + 关键帧」纳入历史：画幅、场景名、当前机位这些改了也不影响画面，
+     * 把它们也记进去只会让用户按十几次撤销才回到想回的那一步。
+     *
+     * scene 可能还没加载出来（下面有早返回），hook 不能条件调用，
+     * 所以这里用一个模块级空场景兜底 —— 它永远等于初始值，不会记出历史。
+     */
+    const historySnapshot = useMemo(() => ({ scene: scene?.scene || EMPTY_SNAPSHOT.scene, tracks }), [scene?.scene, tracks]);
+    const history = useTrumanHistory(scene?.id || "", historySnapshot, (snapshot) => {
+        if (!scene) return;
+        updateScene(scene.id, { scene: snapshot.scene, tracks: snapshot.tracks });
+        // 撤销掉「添加物件」时那个方块已经不存在了，右侧面板会指向空 -> 清掉；
+        // 但如果只是撤销了一次拖动，物件还在，就不该把选中弄丢（用户还要接着调）。
+        setSelectedBlockId((current) => (snapshot.scene.blocks.some((item) => item.id === current) ? current : ""));
+    });
 
     // 播放循环：用 requestAnimationFrame 而不是 setInterval，
     // 掉帧时按真实经过时间推进，动画不会越播越慢。
@@ -258,6 +282,39 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
         }
     };
 
+    /**
+     * 导出整段走位视频。
+     *
+     * 时长取时间轴长度（而不是用户设定的 duration）：用户可能把关键帧拖到设定时长之外，
+     * 按设定时长录会把后半段走位截掉 —— 那个关键帧在界面上明明看得见。
+     */
+    const exportVideo = async () => {
+        if (!canRecordVideo()) return;
+        setVideoProgress(0);
+        try {
+            const { blob, extension } = await recordBlockoutVideo(
+                {
+                    scene: scene.scene,
+                    tracks,
+                    camera,
+                    aspect,
+                    duration: timeline,
+                    scale: 3,
+                    style: {
+                        background: theme === "dark" ? "#181715" : "#f4f2ed",
+                        accent,
+                        // SVG 里网格用 currentColor（stone-500 / stone-400），Canvas 要给具体色。
+                        gridColor: theme === "dark" ? "#a8a29e" : "#78716c",
+                    },
+                },
+                (ratio) => setVideoProgress(ratio),
+            );
+            downloadBlob(blob, `${scene.title}-${camera.name}.${extension}`);
+        } finally {
+            setVideoProgress(null);
+        }
+    };
+
     return (
         <div className="flex h-full min-h-0 flex-col overflow-hidden">
             <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-stone-200 px-6 py-3 dark:border-stone-800">
@@ -272,6 +329,14 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
                     />
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
+                    {/* 撤销/重做：拖坏了不必整场重置。按钮 disabled 时也保留占位，
+                        否则图标会随历史有无左右跳动。 */}
+                    <Tooltip title={t("truman.undo")}>
+                        <Button type="text" icon={<Undo2 className="size-4" />} disabled={!history.canUndo} onClick={history.undo} aria-label={t("truman.undo")} />
+                    </Tooltip>
+                    <Tooltip title={t("truman.redo")}>
+                        <Button type="text" icon={<Redo2 className="size-4" />} disabled={!history.canRedo} onClick={history.redo} aria-label={t("truman.redo")} />
+                    </Tooltip>
                     <Select
                         value={aspect}
                         onChange={(value) => {
@@ -285,6 +350,20 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
                     <Tooltip title={t("truman.resetScene")}>
                         <Button icon={<RotateCcw className="size-4" />} onClick={resetScene}>
                             {t("truman.resetScene")}
+                        </Button>
+                    </Tooltip>
+                    {/* 视频导出比单帧慢得多，按钮上直接显示进度百分比，
+                        否则用户会以为卡死了又点一次。没有关键帧时禁用并说明原因，
+                        而不是点了没反应。 */}
+                    <Tooltip title={tracks.length ? t("truman.exportVideoHint") : t("truman.exportVideoNoTrack")}>
+                        <Button
+                            icon={<Clapperboard className="size-4" />}
+                            loading={videoProgress !== null}
+                            disabled={!canRecordVideo() || !tracks.length}
+                            onClick={() => void exportVideo()}
+                            aria-label={t("truman.exportVideo")}
+                        >
+                            {videoProgress !== null ? `${Math.round(videoProgress * 100)}%` : t("truman.exportVideo")}
                         </Button>
                     </Tooltip>
                     <Button type="primary" icon={<Download className="size-4" />} loading={exporting} onClick={() => void exportFrame()}>
