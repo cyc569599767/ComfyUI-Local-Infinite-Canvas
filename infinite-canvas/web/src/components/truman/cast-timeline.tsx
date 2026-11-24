@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { CastKeyframe, CastTrack, EaseName } from "@/lib/truman/animation";
-import { EASES, resolveEase } from "@/lib/truman/animation";
+import { EASES, resolveEase, trackCurvePaths } from "@/lib/truman/animation";
 import { cn } from "@/lib/utils";
 
 const EASE_LABEL_KEYS: Record<EaseName, string> = {
@@ -195,24 +195,41 @@ export function CastTimeline({
                     </div>
 
                     <div className="flex flex-col gap-1 pt-0.5">
-                        {tracks.map((track) => (
+                        {tracks.map((track) => {
+                            // 曲线要贴住这条轨自己的首末关键帧，不能占满整条时间轴 ——
+                            // 否则 0 秒才开始走位的角色，曲线会从 0 秒一直平到 2 秒。
+                            const trackStart = track.keyframes.length ? Math.min(...track.keyframes.map((frame) => frame.time)) : 0;
+                            const trackFinish = track.keyframes.length ? Math.max(...track.keyframes.map((frame) => frame.time)) : 0;
+                            return (
                             <div key={track.groupId} className="relative h-5 rounded bg-stone-100/70 dark:bg-white/5">
-                                {/* 段线：把相邻关键帧连起来，曲线类型一眼可见。
-                                    hold 画成虚线（保持到下一帧才动），其余画实线。 */}
-                                {track.keyframes.slice(0, -1).map((frame, index) => {
-                                    const next = track.keyframes[index + 1]!;
-                                    return (
-                                        <span
-                                            key={`${frame.id}-seg`}
-                                            aria-hidden
-                                            className={cn("pointer-events-none absolute top-1/2 -translate-y-1/2", resolveEase(track.keyframes, index) === "hold" ? "border-t border-dashed border-stone-400 dark:border-stone-500" : "h-px bg-stone-400/70 dark:bg-stone-500")}
-                                            style={{
-                                                left: `${(frame.time / duration) * 100}%`,
-                                                width: `${((next.time - frame.time) / duration) * 100}%`,
-                                            }}
-                                        />
-                                    );
-                                })}
+                                {/* 走位曲线：y 是「已走完全程的百分之几」，x 是时间。
+                                    线平 = 几乎不动（缓入的起步、hold 的保持），线陡 = 走得快。
+                                    用 SVG 而不是 border：曲线形状才是要表达的信息，
+                                    虚线/实线只能区分「是不是 hold」。 */}
+                                {track.keyframes.length > 1 && trackFinish > trackStart ? (
+                                    <span
+                                        aria-hidden
+                                        className="pointer-events-none absolute inset-y-0"
+                                        style={{ left: `${(trackStart / duration) * 100}%`, width: `${((trackFinish - trackStart) / duration) * 100}%` }}
+                                    >
+                                        <svg viewBox="0 0 100 20" preserveAspectRatio="none" className="size-full overflow-visible">
+                                            {trackCurvePaths(track.keyframes).map((segment, index) => (
+                                                <path
+                                                    key={index}
+                                                    d={segment.path}
+                                                    fill="none"
+                                                    stroke="currentColor"
+                                                    strokeWidth={1.4}
+                                                    strokeLinecap="round"
+                                                    strokeDasharray={segment.ease === "hold" ? "2 2" : undefined}
+                                                    vectorEffect="non-scaling-stroke"
+                                                    // 比轨道底色明显更深：淡一点就只剩「有条线」而读不出形状。
+                                                    className={segment.ease === "hold" ? "text-stone-500 dark:text-stone-400" : "text-stone-600 dark:text-stone-300"}
+                                                />
+                                            ))}
+                                        </svg>
+                                    </span>
+                                ) : null}
                                 {track.keyframes.map((frame, frameIndex) => (
                                     <span
                                         key={frame.id}
@@ -249,7 +266,8 @@ export function CastTimeline({
                                     />
                                 ))}
                             </div>
-                        ))}
+                            );
+                        })}
                     </div>
                 </div>
             </div>

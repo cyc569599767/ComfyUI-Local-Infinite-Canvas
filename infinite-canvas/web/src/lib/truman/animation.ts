@@ -349,6 +349,68 @@ function poseBlock(moved: BlockoutBlock, original: BlockoutBlock, offset: { vx: 
     return { ...moved, z: (moved.z ?? 0) + bob };
 }
 
+/**
+ * 把一条轨道的走位采样成「累计进度随时间」的折线，供时间轴画形状。
+ *
+ * **为什么按整条轨道而不是逐段画。** 逐段画的话每段都从底部画到顶部，
+ * 段与段之间高度会跳回去 —— 看上去像角色每到一个关键帧就瞬移回原点，
+ * 完全误导读图。按整条轨道画时 y 是「已经走了全程的百分之几」，
+ * 相邻段在关键帧处自然接上，这才是「哪里快哪里慢」的正确表达：
+ * 线平 = 几乎不动（缓动的起步、hold 的保持），线陡 = 走得快。
+ *
+ * 采样点直接复现 `easeProgress` 的结果，不另写一套公式 ——
+ * 否则时间轴上画的曲线和角色实际走的曲线会长得不一样，
+ * 用户照着图判断就会判断错。
+ *
+ * 返回 `viewBox="0 0 100 20"` 坐标系里的 path，x 是段时间占整条轨道的比例。
+ */
+export function trackCurvePaths(frames: CastKeyframe[], steps = 16): Array<{ path: string; ease: EaseName }> {
+    const sorted = sortKeyframes(frames);
+    const height = 20;
+    if (sorted.length < 2) return [];
+
+    // 每段的路径长度，以及整条走位的总长（用来把 y 归一化到 0..1）。
+    const lengths: number[] = [];
+    for (let index = 0; index < sorted.length - 1; index++) {
+        const from = sorted[index]!;
+        const to = sorted[index + 1]!;
+        lengths.push(Math.hypot(to.x - from.x, to.y - from.y));
+    }
+    const total = lengths.reduce((sum, value) => sum + value, 0);
+    const span = sorted[sorted.length - 1]!.time - sorted[0]!.time;
+    // 原地不动（或时间为零）时没有「进度」可言，画一条贴底的水平线。
+    if (total <= 0 || span <= 0) {
+        return sorted.slice(0, -1).map((frame, index) => {
+            const next = sorted[index + 1]!;
+            const x0 = ((frame.time - sorted[0]!.time) / span) * 100;
+            const x1 = ((next.time - sorted[0]!.time) / span) * 100;
+            return { path: `M${x0.toFixed(2)},${height} L${x1.toFixed(2)},${height}`, ease: resolveEase(sorted, index) };
+        });
+    }
+
+    const result: Array<{ path: string; ease: EaseName }> = [];
+    let travelled = 0;
+    for (let index = 0; index < sorted.length - 1; index++) {
+        const from = sorted[index]!;
+        const to = sorted[index + 1]!;
+        const ease = resolveEase(sorted, index);
+        const segmentLength = lengths[index]!;
+        const points: string[] = [];
+        for (let step = 0; step <= steps; step++) {
+            const progress = step / steps;
+            const time = from.time + (to.time - from.time) * progress;
+            // 段内已走距离 = 段长 × 缓动进度；加上之前各段的累计值。
+            const done = travelled + segmentLength * easeProgress(ease, progress);
+            const x = ((time - sorted[0]!.time) / span) * 100;
+            const y = height - (done / total) * height;
+            points.push(`${x.toFixed(2)},${y.toFixed(2)}`);
+        }
+        result.push({ path: `M${points.join(" L")}`, ease });
+        travelled += segmentLength;
+    }
+    return result;
+}
+
 /** 一条轨道的总时长 = 末帧时间；没有关键帧时返回 0。 */
 export function trackDuration(tracks: CastTrack[]) {
     let max = 0;

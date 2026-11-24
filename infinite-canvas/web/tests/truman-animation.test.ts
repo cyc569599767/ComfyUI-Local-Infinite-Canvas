@@ -18,6 +18,7 @@ import {
     setKeyframeEase,
     sortKeyframes,
     timelineDuration,
+    trackCurvePaths,
     trackDuration,
     upsertKeyframe,
     type CastKeyframe,
@@ -577,4 +578,128 @@ test("upsert 新建轨道时也保留朝向与标签", () => {
     const tracks = upsertKeyframe([], "cast-0", 1, anchor, { label: "角色 1", facing: "ns" });
     expect(tracks[0]!.label).toBe("角色 1");
     expect(tracks[0]!.keyframes[0]!.facing).toBe("ns");
+});
+
+// ── 时间轴上的曲线可视化 ──
+// 画出来的曲线必须和角色实际走的曲线是同一条，否则用户照着图判断
+// 「哪里快哪里慢」会判断错。
+// 另一个早先的画法错误：逐段各自从底部画到顶部，段与段之间高度跳回去，
+// 看上去像角色每到一个关键帧就瞬移回原点 —— 所以按整条轨道画。
+
+/** 把 path 字符串解析成坐标点，顺带校验格式合法。 */
+function parsePath(path: string): Array<[number, number]> {
+    expect(path.startsWith("M")).toBe(true);
+    return path
+        .slice(1)
+        .split(" L")
+        .map((pair) => {
+            const [x, y] = pair.split(",").map(Number);
+            return [x!, y!] as [number, number];
+        });
+}
+
+/** 造一条两关键帧的轨道，方便直接观察整轨曲线。 */
+function twoFrameTrack(ease: EaseName): CastTrack {
+    return {
+        groupId: "cast-0",
+        label: "角色 1",
+        keyframes: [
+            { id: "a", groupId: "cast-0", time: 0, x: 0, y: 0, ease },
+            { id: "b", groupId: "cast-0", time: 4, x: 400, y: 0 },
+        ],
+    };
+}
+
+test("整轨曲线的端点对齐：底部起、顶部终", () => {
+    for (const ease of EASES) {
+        const segments = trackCurvePaths(twoFrameTrack(ease).keyframes);
+        expect(segments.length).toBe(1);
+        const points = parsePath(segments[0]!.path);
+        // x 铺满 0..100（单段就是整条轨道）
+        expect(points[0]![0]).toBeCloseTo(0, 1);
+        expect(points[points.length - 1]![0]).toBeCloseTo(100, 1);
+        // y 从底(20) 到顶(0)
+        expect(points[0]![1]).toBeCloseTo(20, 1);
+        expect(points[points.length - 1]![1]).toBeCloseTo(0, 1);
+    }
+});
+
+test("整轨曲线的每个采样点都等于 easeProgress 的累计结果", () => {
+    for (const ease of EASES) {
+        const segments = trackCurvePaths(twoFrameTrack(ease).keyframes, 24);
+        const points = parsePath(segments[0]!.path);
+        points.forEach(([x, y], index) => {
+            expect(x).toBeCloseTo((index / 24) * 100, 1);
+            expect(y).toBeCloseTo(20 - easeProgress(ease, index / 24) * 20, 1);
+        });
+    }
+});
+
+test("多段轨道：曲线跨关键帧连续，不会跳回底部（不能逐段归一化）", () => {
+    // 两段等长走位。逐段归一化的话第二段会从 y=20 重新开始 —— 图上像瞬移回原点。
+    const frames: CastKeyframe[] = [
+        { id: "a", groupId: "cast-0", time: 0, x: 0, y: 0, ease: "linear" },
+        { id: "b", groupId: "cast-0", time: 2, x: 100, y: 0, ease: "linear" },
+        { id: "c", groupId: "cast-0", time: 4, x: 200, y: 0 },
+    ];
+    const segments = trackCurvePaths(frames);
+    expect(segments.length).toBe(2);
+    const first = parsePath(segments[0]!.path);
+    const second = parsePath(segments[1]!.path);
+    // 第一段末点 = 第二段起点（y 在中间高度，不是回到 20）
+    expect(first[first.length - 1]![1]).toBeCloseTo(10, 1);
+    expect(second[0]![1]).toBeCloseTo(10, 1);
+    // 且第二段仍在继续向上，最终到顶部
+    expect(second[second.length - 1]![1]).toBeCloseTo(0, 1);
+});
+
+test("多段轨道按距离归一化：走得远的那段在图上更高", () => {
+    // 第一段走 100、第二段走 300（时间相同）
+    const frames: CastKeyframe[] = [
+        { id: "a", groupId: "cast-0", time: 0, x: 0, y: 0, ease: "linear" },
+        { id: "b", groupId: "cast-0", time: 2, x: 100, y: 0, ease: "linear" },
+        { id: "c", groupId: "cast-0", time: 4, x: 400, y: 0 },
+    ];
+    const segments = trackCurvePaths(frames);
+    const first = parsePath(segments[0]!.path);
+    const second = parsePath(segments[1]!.path);
+    // 第一段只走了全程 1/4，所以它结束时高度 y = 20 - 5 = 15
+    expect(first[first.length - 1]![1]).toBeCloseTo(15, 1);
+    // 第二段斜率高得多（同样的 x 宽度走完剩下 3/4）
+    expect(second[second.length - 1]![1]).toBeCloseTo(0, 1);
+});
+
+test("hold 段在图上表现为台阶：先贴底保持，末端才跳", () => {
+    const segments = trackCurvePaths(twoFrameTrack("hold").keyframes, 10);
+    const points = parsePath(segments[0]!.path);
+    for (let index = 0; index < 10; index++) expect(points[index]![1]).toBeCloseTo(20, 1);
+    expect(points[10]![1]).toBeCloseTo(0, 1);
+});
+
+test("单帧或无关键帧时没有曲线可画", () => {
+    expect(trackCurvePaths([])).toEqual([]);
+    expect(trackCurvePaths([{ id: "a", groupId: "cast-0", time: 0, x: 0, y: 0 }])).toEqual([]);
+});
+
+test("原地不动（位置不变）画成贴底水平线，不会除以零产生 NaN", () => {
+    const frames: CastKeyframe[] = [
+        { id: "a", groupId: "cast-0", time: 0, x: 50, y: 50 },
+        { id: "b", groupId: "cast-0", time: 2, x: 50, y: 50 },
+    ];
+    const segments = trackCurvePaths(frames);
+    expect(segments.length).toBe(1);
+    for (const [x, y] of parsePath(segments[0]!.path)) {
+        expect(Number.isFinite(x)).toBe(true);
+        expect(y).toBeCloseTo(20, 5);
+    }
+});
+
+test("曲线 y 单调向上（进度不倒退）", () => {
+    for (const ease of EASES) {
+        const segments = trackCurvePaths(twoFrameTrack(ease).keyframes, 30);
+        const points = parsePath(segments[0]!.path);
+        for (let index = 1; index < points.length; index++) {
+            expect(points[index]![1]).toBeLessThanOrEqual(points[index - 1]![1] + 1e-6);
+        }
+    }
 });
