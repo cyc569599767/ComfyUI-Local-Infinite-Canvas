@@ -4,6 +4,7 @@ import {
     appendKeyframe,
     applyAnimation,
     castAnchor,
+    castFacingOf,
     castGroups,
     DEFAULT_EASE,
     EASES,
@@ -457,4 +458,123 @@ test("多段走位穿过中间关键帧时速度不为零（不顿挫）", () =>
     expect(Math.abs(sampleTracks(tracks, 0.02)[0]!.vx)).toBeLessThan(20);
     // 终点处速度也接近 0
     expect(Math.abs(sampleTracks(tracks, 3.98)[0]!.vx)).toBeLessThan(20);
+});
+
+// ── 朝向关键帧 ──
+// 曾经的真实缺陷：转向按钮只改了「画面上的块」，而关键帧只存 x/y，
+// 渲染按关键帧重新摆位时宽深变化被覆盖率掉 —— 点「转向」纹丝不动。
+
+test("关键帧存了朝向时，渲染结果真的转向了", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    const baseFacing = castFacingOf(scene, "cast-0");
+    const other = baseFacing === "ns" ? "ew" : "ns";
+    const tracks: CastTrack[] = [
+        {
+            groupId: "cast-0",
+            label: "角色 1",
+            keyframes: [{ id: "a", groupId: "cast-0", time: 0, x: anchor.x, y: anchor.y, facing: other }],
+        },
+    ];
+    const rendered = applyAnimation(scene, tracks, 0);
+    expect(castFacingOf(rendered, "cast-0")).toBe(other);
+    // 宽深必须真的互换了，而不是只有字段变了
+    const dims = (source: typeof scene) => source.blocks.filter((item) => item.groupId === "cast-0").map((item) => `${item.w}x${item.d}`);
+    expect(dims(rendered)).not.toEqual(dims(scene));
+});
+
+test("关键帧没有朝向时不干预基准姿态", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    const tracks: CastTrack[] = [{ groupId: "cast-0", label: "角色 1", keyframes: [{ id: "a", groupId: "cast-0", time: 0, x: anchor.x, y: anchor.y }] }];
+    const rendered = applyAnimation(scene, tracks, 0);
+    // 位置与朝向都应与基准一致
+    expect(castAnchor(rendered, "cast-0")!.x).toBeCloseTo(anchor.x, 5);
+    expect(castAnchor(rendered, "cast-0")!.y).toBeCloseTo(anchor.y, 5);
+    expect(castFacingOf(rendered, "cast-0")).toBe(castFacingOf(scene, "cast-0"));
+});
+
+test("朝向是离散的：按关键帧时刻切换，中间不出现半转", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    const base = castFacingOf(scene, "cast-0");
+    const other = base === "ns" ? "ew" : "ns";
+    const tracks: CastTrack[] = [
+        {
+            groupId: "cast-0",
+            label: "角色 1",
+            keyframes: [
+                { id: "a", groupId: "cast-0", time: 0, x: anchor.x, y: anchor.y, facing: base },
+                // 2 秒处转身，位置不变
+                { id: "b", groupId: "cast-0", time: 2, x: anchor.x, y: anchor.y, facing: other },
+            ],
+        },
+    ];
+    // 2 秒前保持原朝向
+    expect(castFacingOf(applyAnimation(scene, tracks, 0.5), "cast-0")).toBe(base);
+    expect(castFacingOf(applyAnimation(scene, tracks, 1.99), "cast-0")).toBe(base);
+    // 到点即切换，不存在「转了一半」
+    expect(castFacingOf(applyAnimation(scene, tracks, 2), "cast-0")).toBe(other);
+    expect(castFacingOf(applyAnimation(scene, tracks, 3), "cast-0")).toBe(other);
+});
+
+test("首帧之前的时刻沿用第一帧的朝向", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    const base = castFacingOf(scene, "cast-0");
+    const other = base === "ns" ? "ew" : "ns";
+    // 首帧从 1 秒才开始，但朝向写在 1 秒那帧上
+    const tracks: CastTrack[] = [
+        {
+            groupId: "cast-0",
+            label: "角色 1",
+            keyframes: [
+                { id: "a", groupId: "cast-0", time: 1, x: anchor.x, y: anchor.y, facing: other },
+                { id: "b", groupId: "cast-0", time: 4, x: anchor.x + 100, y: anchor.y, facing: other },
+            ],
+        },
+    ];
+    // t=0 时不该突然用另一套姿态再在 1 秒转过去，会闪一下
+    expect(castFacingOf(applyAnimation(scene, tracks, 0), "cast-0")).toBe(other);
+});
+
+test("upsert 不传 facing 时保留原有朝向（拖位置不该顺手清掉朝向）", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    const tracks = upsertKeyframe([], "cast-0", 0, anchor, { label: "角色 1", facing: "ns" });
+    expect(tracks[0]!.keyframes[0]!.facing).toBe("ns");
+    // 同一时刻只更新位置
+    const moved = upsertKeyframe(tracks, "cast-0", 0, { x: anchor.x + 50, y: anchor.y }, { label: "角色 1" });
+    expect(moved[0]!.keyframes[0]!.facing).toBe("ns");
+    expect(moved[0]!.keyframes[0]!.x).toBeCloseTo(anchor.x + 50, 5);
+});
+
+test("转向后位置锚点不漂移", () => {
+    const anchor = castAnchor(scene, "cast-0")!;
+    const base = castFacingOf(scene, "cast-0");
+    const other = base === "ns" ? "ew" : "ns";
+    const tracks: CastTrack[] = [{ groupId: "cast-0", label: "角色 1", keyframes: [{ id: "a", groupId: "cast-0", time: 0, x: anchor.x, y: anchor.y, facing: other }] }];
+    // 关键帧里的 x/y 就是最终锚点 —— 旋转会改包围盒，但不能再把角色挪走
+    const rendered = applyAnimation(scene, tracks, 0);
+    expect(castAnchor(rendered, "cast-0")!.x).toBeCloseTo(anchor.x, 5);
+    expect(castAnchor(rendered, "cast-0")!.y).toBeCloseTo(anchor.y, 5);
+});
+
+test("upsert 到「附近没有帧」的新时刻时，朝向不能丢", () => {
+    // 真实缺陷回归：末行 appendKeyframe 漏传 options，导致
+    // 「在 2.5 秒点转向」新增的那一帧 facing 为空，转向被静默丢掉。
+    const anchor = castAnchor(scene, "cast-0")!;
+    // 先有 t=0 的一帧（原朝向）
+    let tracks = upsertKeyframe([], "cast-0", 0, anchor, { label: "角色 1", facing: "ew" });
+    expect(tracks[0]!.keyframes[0]!.facing).toBe("ew");
+    // 在 2.5 秒新增一帧并转向 —— 这是走「附近没有帧 -> append」那条分支
+    tracks = upsertKeyframe(tracks, "cast-0", 2.5, { x: anchor.x - 3, y: anchor.y + 3 }, { label: "角色 1", facing: "ns" });
+    expect(tracks[0]!.keyframes.length).toBe(2);
+    const later = tracks[0]!.keyframes.find((frame) => frame.time === 2.5)!;
+    expect(later.facing).toBe("ns");
+    // 并且渲染出来真的转向了
+    expect(castFacingOf(applyAnimation(scene, tracks, 3), "cast-0")).toBe("ns");
+});
+
+test("upsert 新建轨道时也保留朝向与标签", () => {
+    // 同一条漏传路径的另一个入口：轨道还不存在
+    const anchor = castAnchor(scene, "cast-0")!;
+    const tracks = upsertKeyframe([], "cast-0", 1, anchor, { label: "角色 1", facing: "ns" });
+    expect(tracks[0]!.label).toBe("角色 1");
+    expect(tracks[0]!.keyframes[0]!.facing).toBe("ns");
 });

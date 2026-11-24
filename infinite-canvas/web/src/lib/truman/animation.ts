@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 
 import type { BlockoutBlock, BlockoutScene } from "@/lib/truman/blockout";
+import { faceGroup, groupAnchorOf, groupFacingOf, translateGroupOf, type CastFacing } from "@/lib/truman/cast-geometry";
 
 /**
  * 白模预演的走位关键帧与行走动画。
@@ -95,6 +96,14 @@ export type CastKeyframe = {
     /** 该时刻角色包围盒左上角的位置；用组锚点而不是中心，避免尺寸变化时抖动。 */
     x: number;
     y: number;
+    /**
+     * 该时刻的朝向（肩膀跨哪个轴）。
+     *
+     * 不存朝向的后果是「转向」按钮在有关键帧时完全失效：旋转只改了画面上的块，
+     * 而渲染是「按关键帧重新摆位」的，宽深没被记录就被覆盖率掉 ——
+     * 点了转向纹丝不动。缺省视为不干预朝向（保持基准场景的姿态）。
+     */
+    facing?: CastFacing;
     /** 本帧到下一帧之间的插值曲线；缺省按 DEFAULT_EASE 处理。 */
     ease?: EaseName;
 };
@@ -105,8 +114,8 @@ export type CastTrack = {
     keyframes: CastKeyframe[];
 };
 
-/** 采样结果：某角色的位置、行进速度（决定要不要摆腿）与累计步程（决定摆到第几下）。 */
-export type CastSample = { groupId: string; x: number; y: number; vx: number; vy: number; traveled: number };
+/** 采样结果：某角色的位置、行进速度（决定要不要摆腿）、累计步程与朝向。 */
+export type CastSample = { groupId: string; x: number; y: number; vx: number; vy: number; traveled: number; facing?: CastFacing };
 
 const LEG_SWING = 2.6; // 腿沿行进方向的最大位移
 const ARM_SWING = 2.2;
@@ -148,15 +157,12 @@ export function castGroups(scene: BlockoutScene): Array<{ groupId: string; label
 
 /** 角色组当前的包围盒左上角，用于「在当前位置打一个关键帧」。 */
 export function castAnchor(scene: BlockoutScene, groupId: string): { x: number; y: number } | null {
-    const members = scene.blocks.filter((item) => item.groupId === groupId);
-    if (!members.length) return null;
-    let minX = Infinity;
-    let minY = Infinity;
-    for (const item of members) {
-        minX = Math.min(minX, item.x);
-        minY = Math.min(minY, item.y);
-    }
-    return { x: minX, y: minY };
+    return groupAnchorOf(scene.blocks, groupId);
+}
+
+/** 角色组当前朝向；渲染端与编辑器都用它判断「要不要转向」。 */
+export function castFacingOf(scene: BlockoutScene, groupId: string): CastFacing {
+    return groupFacingOf(scene.blocks, groupId);
 }
 
 /** 按时间排序的关键帧；存的时候就排好，采样时不再每次排序。 */
@@ -178,8 +184,37 @@ export function sampleTracks(tracks: CastTrack[], time: number): CastSample[] {
         const now = sampleTrackAt(frames, time);
         const ahead = sampleTrackAt(frames, time + epsilon);
         const behind = sampleTrackAt(frames, time - epsilon);
-        return [{ groupId: track.groupId, x: now.x, y: now.y, vx: (ahead.x - behind.x) / (2 * epsilon), vy: (ahead.y - behind.y) / (2 * epsilon), traveled: traveledAt(frames, time) }];
+        return [
+            {
+                groupId: track.groupId,
+                x: now.x,
+                y: now.y,
+                vx: (ahead.x - behind.x) / (2 * epsilon),
+                vy: (ahead.y - behind.y) / (2 * epsilon),
+                traveled: traveledAt(frames, time),
+                facing: facingAt(frames, time),
+            },
+        ];
     });
+}
+
+/**
+ * 某一时刻的朝向。
+ *
+ * 朝向是**离散**的（只有两种），所以不做插值 —— 插值会得出「半转」这种
+ * AABB 表达不了的中间态。取「当前所处那一段的起点帧」的朝向：
+ * 用户在 2 秒处设成东西向，就从 2 秒起转向，之前保持原样。
+ * 帧上没有 facing 时不干预（返回 undefined，渲染端保留基准姿态）。
+ */
+function facingAt(frames: CastKeyframe[], time: number): CastFacing | undefined {
+    let current: CastFacing | undefined;
+    for (const frame of frames) {
+        if (frame.time > time) break;
+        if (frame.facing) current = frame.facing;
+    }
+    // 首帧之前的时刻：沿用第一帧的朝向，避免片头是另一种姿态再突然转。
+    if (!current) current = frames.find((frame) => frame.facing)?.facing;
+    return current;
 }
 
 /**
@@ -236,24 +271,35 @@ export function applyAnimation(scene: BlockoutScene, tracks: CastTrack[], time: 
     const samples = sampleTracks(tracks, time);
     if (!samples.length) return scene;
 
-    const targets = new Map<string, { x: number; y: number; vx: number; vy: number; traveled: number; currentX: number; currentY: number }>();
+    // 先把所有需要转向的组转好，再统一平移。
+    // 顺序很重要：旋转会改包围盒尺寸与锚点，先转后移才能保证
+    // 「关键帧里的 x/y 就是最终锚点」——反过来先移后转，锚点会被旋转带偏。
+    let blocks = scene.blocks;
+    const targets = new Map<string, { x: number; y: number; vx: number; vy: number; traveled: number }>();
     for (const sample of samples) {
-        const anchor = castAnchor(scene, sample.groupId);
-        // 轨道可能指向已被删除的角色组；不跳过会白白算一遍再返回新对象。
-        if (!anchor) continue;
-        targets.set(sample.groupId, { x: sample.x, y: sample.y, vx: sample.vx, vy: sample.vy, traveled: sample.traveled, currentX: anchor.x, currentY: anchor.y });
+        if (!groupAnchorOf(scene.blocks, sample.groupId)) continue;
+        if (sample.facing) blocks = faceGroup(blocks, sample.groupId, sample.facing);
+        targets.set(sample.groupId, { x: sample.x, y: sample.y, vx: sample.vx, vy: sample.vy, traveled: sample.traveled });
     }
     if (!targets.size) return scene;
 
-    const blocks: BlockoutBlock[] = scene.blocks.map((item) => {
+    // 转向之后锚点可能变了（包围盒宽深互换），必须重新取一次当前锚点。
+    const anchors = new Map<string, { x: number; y: number }>();
+    for (const groupId of targets.keys()) {
+        const anchor = groupAnchorOf(blocks, groupId);
+        if (anchor) anchors.set(groupId, anchor);
+    }
+
+    const posed = blocks.map((item) => {
         if (!item.groupId) return item;
         const target = targets.get(item.groupId);
-        if (!target) return item;
+        const anchor = anchors.get(item.groupId);
+        if (!target || !anchor) return item;
         // 组内每块按「目标锚点 − 当前锚点」整体平移，保持部件相对位置不变。
-        const moved: BlockoutBlock = { ...item, x: item.x + (target.x - target.currentX), y: item.y + (target.y - target.currentY) };
+        const moved: BlockoutBlock = { ...item, x: item.x + (target.x - anchor.x), y: item.y + (target.y - anchor.y) };
         return poseBlock(moved, item, target);
     });
-    return { ...scene, blocks };
+    return { ...scene, blocks: posed };
 }
 
 /**
@@ -328,8 +374,8 @@ export function timelineDuration(tracks: CastTrack[], preferred: string) {
  * 这是最常用的操作：先把角色摆到起点，再点一下「记录走位」，
  * 拖时间轴到末尾把角色挪到终点。这里只加末帧，起点由调用方保证。
  */
-export function appendKeyframe(tracks: CastTrack[], groupId: string, time: number, anchor: { x: number; y: number }, label?: string): CastTrack[] {
-    const frame: CastKeyframe = { id: nanoid(), groupId, time: Math.max(0, time), x: anchor.x, y: anchor.y };
+export function appendKeyframe(tracks: CastTrack[], groupId: string, time: number, anchor: { x: number; y: number }, label?: string, facing?: CastFacing): CastTrack[] {
+    const frame: CastKeyframe = { id: nanoid(), groupId, time: Math.max(0, time), x: anchor.x, y: anchor.y, ...(facing ? { facing } : {}) };
     const existing = tracks.find((track) => track.groupId === groupId);
     if (!existing) return [...tracks, { groupId, label: label || groupId, keyframes: [frame] }];
     return tracks.map((track) => (track.groupId === groupId ? { ...track, keyframes: sortKeyframes([...track.keyframes, frame]) } : track));
@@ -389,19 +435,41 @@ export function seedTracks(scene: BlockoutScene, tracks: CastTrack[]): CastTrack
  * label 只在新建轨道时用：轨道名显示成 cast-0 对用户毫无意义，
  * 传方块上的「角色 1」才有用。
  */
-export function upsertKeyframe(tracks: CastTrack[], groupId: string, time: number, anchor: { x: number; y: number }, options: { label?: string; tolerance?: number } = {}): CastTrack[] {
+export function upsertKeyframe(
+    tracks: CastTrack[],
+    groupId: string,
+    time: number,
+    anchor: { x: number; y: number },
+    options: { label?: string; tolerance?: number; facing?: CastFacing } = {},
+): CastTrack[] {
     const tolerance = options.tolerance ?? 0.08;
     const target = tracks.find((track) => track.groupId === groupId);
     if (!target) {
-        return appendKeyframe(tracks, groupId, time, anchor, options.label);
+        return appendKeyframe(tracks, groupId, time, anchor, options.label, options.facing);
     }
     const near = target.keyframes.find((frame) => Math.abs(frame.time - time) <= tolerance);
     if (near) {
         return tracks.map((track) =>
-            track.groupId === groupId ? { ...track, keyframes: sortKeyframes(track.keyframes.map((frame) => (frame.id === near.id ? { ...frame, time: Math.max(0, time), x: anchor.x, y: anchor.y } : frame))) } : track,
+            track.groupId === groupId
+                ? {
+                      ...track,
+                      keyframes: sortKeyframes(
+                          track.keyframes.map((frame) =>
+                              frame.id === near.id
+                                  // facing 用展开而不是直接赋值：不传时保持原值，
+                                  // 否则「只拖动位置」会把已记录的朝向清掉。
+                                  ? { ...frame, time: Math.max(0, time), x: anchor.x, y: anchor.y, ...(options.facing ? { facing: options.facing } : {}) }
+                                  : frame,
+                          ),
+                      ),
+                  }
+                : track,
         );
     }
-    return appendKeyframe(tracks, groupId, time, anchor);
+    // 附近没有帧 -> 新增。这里必须把 label / facing 一起带上：
+    // 早先漏传过，结果是「在 2.5 秒点转向」新增的那一帧 facing 为空，
+    // 转向被静默丢掉，只有首帧那次能生效。
+    return appendKeyframe(tracks, groupId, time, anchor, options.label, options.facing);
 }
 
 /** 对比两帧场景，找出位置发生变化的角色组（用于「拖了谁就给谁记关键帧」）。 */

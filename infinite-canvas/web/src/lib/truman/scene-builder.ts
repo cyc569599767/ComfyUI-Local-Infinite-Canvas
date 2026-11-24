@@ -1,6 +1,7 @@
 import { nanoid } from "nanoid";
 
 import type { BlockoutBlock, BlockoutCamera, BlockoutScene } from "@/lib/truman/blockout";
+import { faceGroup, groupAnchorOf, groupBoundsOf, groupFacingOf, translateGroupOf } from "@/lib/truman/cast-geometry";
 
 /**
  * 「一句话搭白模」的场景生成器。
@@ -375,27 +376,12 @@ export function moveCast(scene: BlockoutScene, dx: number, dy: number, castIndex
 
 /** 按 groupId 平移角色组：新加的角色用 nanoid 当 groupId，就没有 cast-N 下标可用。 */
 export function moveCastGroup(scene: BlockoutScene, groupId: string, dx: number, dy: number) {
-    return {
-        ...scene,
-        blocks: scene.blocks.map((item) => (item.groupId === groupId ? { ...item, x: item.x + dx, y: item.y + dy } : item)),
-    };
+    return { ...scene, blocks: translateGroupOf(scene.blocks, groupId, dx, dy) };
 }
 
-/** 一组方块的包围盒：转向和走位都按整组算，逐块判断会得出互相矛盾的朝向。 */
+/** 一组方块的包围盒。实际算法在 cast-geometry，行走动画也要用同一份。 */
 export function groupBounds(scene: BlockoutScene, groupId: string) {
-    const members = scene.blocks.filter((item) => item.groupId === groupId);
-    if (!members.length) return null;
-    let minX = Infinity;
-    let minY = Infinity;
-    let maxX = -Infinity;
-    let maxY = -Infinity;
-    for (const item of members) {
-        minX = Math.min(minX, item.x);
-        minY = Math.min(minY, item.y);
-        maxX = Math.max(maxX, item.x + item.w);
-        maxY = Math.max(maxY, item.y + item.d);
-    }
-    return { minX, minY, maxX, maxY, centerX: (minX + maxX) / 2, centerY: (minY + maxY) / 2, width: maxX - minX, depth: maxY - minY };
+    return groupBoundsOf(scene.blocks, groupId);
 }
 
 /**
@@ -405,9 +391,7 @@ export function groupBounds(scene: BlockoutScene, groupId: string) {
  * 一边明显长于另一边：东西向站 → 盒子在 x 上更长，即面朝南北。
  */
 export function castFacing(scene: BlockoutScene, castIndex = 0): "north" | "east" {
-    const bounds = groupBounds(scene, `cast-${castIndex}`);
-    if (!bounds) return "north";
-    return bounds.width >= bounds.depth ? "north" : "east";
+    return groupFacingOf(scene.blocks, `cast-${castIndex}`) === "ns" ? "north" : "east";
 }
 
 /**
@@ -420,20 +404,14 @@ export function faceCast(scene: BlockoutScene, castIndex: number, facing: "north
     return faceCastGroup(scene, `cast-${castIndex}`, facing);
 }
 
-/** 按 groupId 转向：新加的角色用 nanoid 当 groupId，没有 cast-N 下标。 */
+/**
+ * 按 groupId 转向：新加的角色用 nanoid 当 groupId，没有 cast-N 下标。
+ *
+ * 只区分「南北向」与「东西向」两种：渲染器只吃轴对齐盒子，
+ * 转 180° 在 AABB 上看不出来，细分没有意义。
+ */
 export function faceCastGroup(scene: BlockoutScene, groupId: string, facing: "north" | "south" | "east" | "west" = "north") {
-    const bounds = groupBounds(scene, groupId);
-    if (!bounds) return scene;
     const wantsNorthSouth = facing === "north" || facing === "south";
-    const currentlyNorthSouth = bounds.width >= bounds.depth;
-    if (wantsNorthSouth === currentlyNorthSouth) return scene;
-    const { centerX, centerY } = bounds;
-    return {
-        ...scene,
-        blocks: scene.blocks.map((item) => {
-            if (item.groupId !== groupId) return item;
-            // 绕整组中心逆时针 90°：宽深互换，坐标跟着一起转。
-            return { ...item, x: centerX + centerY - item.y - item.d, y: centerY + (item.x - centerX), w: item.d, d: item.w };
-        }),
-    };
+    const next = faceGroup(scene.blocks, groupId, wantsNorthSouth ? "ns" : "ew");
+    return next === scene.blocks ? scene : { ...scene, blocks: next };
 }

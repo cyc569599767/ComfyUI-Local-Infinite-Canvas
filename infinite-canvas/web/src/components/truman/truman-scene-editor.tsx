@@ -9,7 +9,7 @@ import { CastTimeline } from "@/components/truman/cast-timeline";
 import { useTrumanHistory, type TrumanSnapshot } from "@/components/truman/use-truman-history";
 import { useTrumanStore, type TrumanScene } from "@/stores/use-truman-store";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { applyAnimation, castAnchor, castGroups, moveKeyframe, movedCastGroups, removeKeyframe, seedTracks, setKeyframeEase, timelineDuration, upsertKeyframe } from "@/lib/truman/animation";
+import { applyAnimation, castAnchor, castFacingOf, castGroups, moveKeyframe, movedCastGroups, removeKeyframe, seedTracks, setKeyframeEase, timelineDuration, upsertKeyframe } from "@/lib/truman/animation";
 import { PRIMITIVES, addCamera, addPrimitive, buildSceneFromPrompt, faceCastGroup, moveCastGroup, removeBlock, removeCamera, type BlockoutPrimitive } from "@/lib/truman/scene-builder";
 import { selectedBounds } from "@/lib/truman/pick";
 import { canRecordVideo, downloadBlob, recordBlockoutVideo } from "@/lib/truman/video-export";
@@ -149,6 +149,9 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
         if (!groupId) return;
         const delta = 40;
         const base = animatedScene || scene.scene;
+        // 「转向」是**切换**朝向，不是「转到朝北」：调用 faceCastGroup 的默认参数
+        // 会每次都转到 ns，于是在 ns 上连点两次毫无反应。这里显式传反向。
+        const flipped: "ns" | "ew" = castFacingOf(base, groupId) === "ns" ? "ew" : "ns";
         const moved =
             action === "advance"
                 ? moveCastGroup(base, groupId, 0, -delta)
@@ -158,10 +161,13 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
                     ? moveCastGroup(base, groupId, -delta, 0)
                     : action === "right"
                       ? moveCastGroup(base, groupId, delta, 0)
-                      : faceCastGroup(base, groupId);
+                      : faceCastGroup(base, groupId, flipped === "ns" ? "north" : "east");
         const anchor = castAnchor(moved, groupId);
         if (!anchor) return;
-        const nextTracks = upsertKeyframe(tracks.length ? tracks : seedTracks(scene.scene, []), groupId, time, anchor, { label: castLabel(groupId) });
+        // 朝向必须一起写进关键帧：渲染是按关键帧重新摆位的，
+        // 只存 x/y 的话「转向」的宽深变化会被覆盖率掉，点了纹丝不动。
+        const facing = castFacingOf(moved, groupId);
+        const nextTracks = upsertKeyframe(tracks.length ? tracks : seedTracks(scene.scene, []), groupId, time, anchor, { label: castLabel(groupId), facing });
         updateScene(scene.id, { tracks: nextTracks });
     };
     const resetScene = () => {
@@ -198,11 +204,12 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
     const addKeyframeAtCursor = () => {
         const groupId = selectedGroupId || groups[0]?.groupId;
         if (!groupId) return;
-        const anchor = castAnchor(animatedScene || scene.scene, groupId);
+        const shown = animatedScene || scene.scene;
+        const anchor = castAnchor(shown, groupId);
         if (!anchor) return;
         const base = tracks.length ? tracks : seedTracks(scene.scene, []);
-        // 记的是「画面当前显示的位置」，所以取采样后的锚点，而不是基准场景的。
-        updateScene(scene.id, { tracks: upsertKeyframe(base, groupId, time, anchor, { label: castLabel(groupId) }) });
+        // 记的是「画面当前显示的位置与朝向」，所以取采样后的值，而不是基准场景的。
+        updateScene(scene.id, { tracks: upsertKeyframe(base, groupId, time, anchor, { label: castLabel(groupId), facing: castFacingOf(shown, groupId) }) });
     };
 
     /**
@@ -238,7 +245,7 @@ export function TrumanSceneEditor({ sceneId, onBack }: { sceneId: string; onBack
         for (const groupId of movedGroups) {
             const anchor = castAnchor(next, groupId);
             if (!anchor) continue;
-            nextTracks = upsertKeyframe(nextTracks, groupId, time, anchor, { label: castLabel(groupId) });
+            nextTracks = upsertKeyframe(nextTracks, groupId, time, anchor, { label: castLabel(groupId), facing: castFacingOf(next, groupId) });
         }
         updateScene(scene.id, { tracks: nextTracks });
     };
