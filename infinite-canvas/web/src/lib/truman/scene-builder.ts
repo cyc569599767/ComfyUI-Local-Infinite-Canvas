@@ -286,9 +286,76 @@ export function emptyScene(): BlockoutScene {
     };
 }
 
+/** 可手动添加的方块类型：尺寸和色调都已定好，用户只填位置。 */
+export type BlockoutPrimitive = "building" | "wall" | "box" | "person" | "car" | "tree" | "lamp" | "road";
+
+export const PRIMITIVES: BlockoutPrimitive[] = ["building", "wall", "box", "road", "person", "car", "tree", "lamp"];
+
+/**
+ * 在指定位置放一个预设方块。
+ *
+ * 人物/车/树/路灯是多块拼成的，共享一个新的 groupId，
+ * 这样点其中一块就能整体选中和拖动，不会把人拆成碎片。
+ */
+export function addPrimitive(scene: BlockoutScene, primitive: BlockoutPrimitive, x: number, y: number): BlockoutScene {
+    const groupId = nanoid();
+    const added: BlockoutBlock[] = (() => {
+        switch (primitive) {
+            case "building":
+                return [
+                    block({ x, y, w: 160, d: 140, h: 200, windows: true, label: "建筑" }),
+                    block({ x: x + 20, y: y + 20, z: 200, w: 120, d: 100, h: 26, label: "建筑" }),
+                ];
+            case "wall":
+                return [block({ x, y, w: 240, d: 14, h: 110, label: "墙" })];
+            case "box":
+                return [block({ x, y, w: 90, d: 90, h: 70, label: "体块" })];
+            case "road":
+                // 路面必须落在 layer 0，否则会被刚加进去的立体物盖住。
+                return [block({ x, y, w: 620, d: 120, h: 2, tone: "road", layer: 0, label: "路面" })];
+            case "person":
+                return person(x, y, 2.4, "x", groupId, "角色", "accent");
+            case "car":
+                return car(x, y, groupId);
+            case "tree":
+                return tree(x, y, groupId);
+            case "lamp":
+                return streetLamp(x, y, groupId);
+        }
+    })();
+    return { ...scene, blocks: [...scene.blocks, ...added] };
+}
+
+/**
+ * 删除一个方块（连同它的整组）。
+ *
+ * 返回实际删掉的块数：多块组的人物一次会删 6 块，调用方需要这个数来提示用户。
+ */
+export function removeBlock(scene: BlockoutScene, blockId: string): { scene: BlockoutScene; removed: number } {
+    const target = scene.blocks.find((item) => item.id === blockId);
+    if (!target) return { scene, removed: 0 };
+    const blocks = target.groupId ? scene.blocks.filter((item) => item.groupId !== target.groupId) : scene.blocks.filter((item) => item.id !== blockId);
+    return { scene: { ...scene, blocks }, removed: scene.blocks.length - blocks.length };
+}
+
+/** 追加一台机位：参数复制当前选中那台，避免新机位对着空气。 */
+export function addCamera(scene: BlockoutScene, from?: BlockoutCamera): BlockoutScene {
+    const base = from || scene.cameras[0];
+    const camera: BlockoutCamera = base
+        ? { ...base, id: nanoid(), name: `机位 ${scene.cameras.length + 1}`, rig: false }
+        : { id: nanoid(), name: "机位 1", target: [0, 0, 20], distance: 600, elevation: 20, azimuth: 0, focal: 1.5, rig: true };
+    return { ...scene, cameras: [...scene.cameras, camera] };
+}
+
+/** 删掉一台机位；最后一台不能删（没有机位就没法渲染）。 */
+export function removeCamera(scene: BlockoutScene, cameraId: string): BlockoutScene {
+    if (scene.cameras.length <= 1) return scene;
+    return { ...scene, cameras: scene.cameras.filter((item) => item.id !== cameraId) };
+}
+
 /**
  * 人物走位：把角色整体平移一段（用于「角色从 A 走到 B」）。
- * 只动带 groupId 且 label 以「角色」开头的方块，避免把建筑一起搬走。
+ * 只动 cast-N 组，避免把建筑一起搬走。
  */
 export function moveCast(scene: BlockoutScene, dx: number, dy: number, castIndex = 0) {
     const groupId = `cast-${castIndex}`;

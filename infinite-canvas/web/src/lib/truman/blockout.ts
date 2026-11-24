@@ -145,6 +145,34 @@ export type RenderOptions = {
     showGrid?: boolean;
 };
 
+/**
+ * 把一组世界坐标点投影到画面坐标（viewBox 单位）。
+ *
+ * 渲染器内部的投影是闭包，但编辑器需要单独投影「选中框的 8 个角点」，
+ * 所以把这段抽出来复用 —— 两道公式不可能再各写一份然后慢慢漂移。
+ * 镜头背后的点会被丢弃（返回 null），调用方需自己过滤。
+ */
+export function projectPoints(camera: BlockoutCamera, aspect: string, points: Vec3[]): Array<[number, number] | null> {
+    const { width, height } = frameSize(aspect);
+    const pitch = (camera.elevation * Math.PI) / 180;
+    const yaw = (camera.azimuth * Math.PI) / 180;
+    const eye: Vec3 = [
+        camera.target[0] + Math.sin(yaw) * Math.cos(pitch) * camera.distance,
+        camera.target[1] + Math.cos(yaw) * Math.cos(pitch) * camera.distance,
+        camera.target[2] + Math.sin(pitch) * camera.distance,
+    ];
+    const forward = normalize(sub(camera.target, eye));
+    const right = normalize(cross([0, 0, 1], forward));
+    const up = cross(forward, right);
+    const lens = (camera.focal * Math.max(width, height)) / 2;
+    return points.map((point) => {
+        const offset = sub(point, eye);
+        const z = dot(offset, forward);
+        if (z < 1) return null;
+        return [width / 2 + (lens * dot(offset, right)) / z, height / 2 - (lens * dot(offset, up)) / z];
+    });
+}
+
 export function renderBlockout(scene: BlockoutScene, camera: BlockoutCamera, aspect: string, options: RenderOptions = {}): BlockoutRender {
     const { width, height } = frameSize(aspect);
     const accent = options.accent || "#6366f1";
