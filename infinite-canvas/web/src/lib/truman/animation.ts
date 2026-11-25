@@ -453,13 +453,20 @@ export function trackDuration(tracks: CastTrack[]) {
 /**
  * 时间轴长度。
  *
- * 用户设定的 duration 是「预演多长」，但关键帧可能超出它，
- * 所以取两者较大值再留 1 秒余量 —— 否则刚拖到末尾的关键帧会被裁掉看不见。
+ * 用户设定的 duration 是「预演多长」，但关键帧可能超出它，所以取两者较大值。
+ *
+ * 「留 1 秒余量」只在关键帧顶到（或超出）设定时长时才加：用户选了 10s
+ * 就是要一条 10s 的片子，末帧打在 10s 上时若无条件 +1，时间轴和导出
+ * 都会变成 11s —— 差 1 秒看起来像「导出不准」，其实是这里多给了。
+ * 而关键帧在设定时长之内时不需要余量：末尾的空档是用户要的留白。
  */
 export function timelineDuration(tracks: CastTrack[], preferred: string) {
     const base = preferred === "auto" ? 0 : Number(preferred) || 0;
     const keyed = trackDuration(tracks);
-    return Math.max(base, keyed + 1, 5);
+    // 末帧贴在设定时长上时会有几毫秒浮点误差（9.97 / 10.0001），
+    // 用 0.05 容差判「顶到末尾」，否则差 0.03 秒又会被算成「超出」而多给 1 秒。
+    if (base > 0 && keyed <= base + 0.05) return Math.max(base, 5);
+    return Math.max(keyed > 0 ? keyed + 1 : 0, 5);
 }
 
 /**

@@ -167,14 +167,23 @@ test("空关键帧时 applyAnimation 原样返回", () => {
     expect(applyAnimation(scene, [trackOf("cast-99", [[0, 0, 0], [1, 10, 10]])], 0.5)).toBe(scene);
 });
 
-test("时间轴长度取「设定时长」与「关键帧末刻+1」的较大值", () => {
+test("时间轴长度取「设定时长」与「关键帧末刻」的较大值，只在关键帧顶到末尾时留余量", () => {
     const tracks = [trackOf("cast-0", [[0, 0, 0], [12, 10, 0]])];
     expect(trackDuration(tracks)).toBe(12);
-    // 关键帧超出自定义时长时，时间轴要跟着长
+    // 关键帧超出自定义时长时，时间轴要跟着长，并留 1 秒余量免得末帧贴着边缘
     expect(timelineDuration(tracks, "5")).toBe(13);
     // 关键帧很短时至少给 5 秒，否则时间轴挤成一条线
     expect(timelineDuration([], "auto")).toBe(5);
     expect(timelineDuration([], "10")).toBe(10);
+    // 末帧正好落在设定时长上：不能再 +1，否则选了 10s 会导出 11s
+    const onEnd = [trackOf("cast-0", [[0, 0, 0], [10, 10, 0]])];
+    expect(timelineDuration(onEnd, "10")).toBe(10);
+    // 末帧在设定时长之内：末尾留白是用户要的，不加余量
+    const inside = [trackOf("cast-0", [[0, 0, 0], [4, 10, 0]])];
+    expect(timelineDuration(inside, "10")).toBe(10);
+    // 浮点误差（9.97 / 10.2）也要按「顶到末尾」处理，不能差 0.03 秒就多给 1 秒
+    expect(timelineDuration([trackOf("cast-0", [[0, 0, 0], [9.97, 10, 0]])], "10")).toBe(10);
+    expect(timelineDuration([trackOf("cast-0", [[0, 0, 0], [10.2, 10, 0]])], "10")).toBe(11.2);
 });
 
 test("seedTracks 给每个角色补一条 t=0 起始帧，已有的不覆盖", () => {
