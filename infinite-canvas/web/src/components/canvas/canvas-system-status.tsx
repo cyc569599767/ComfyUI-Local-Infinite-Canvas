@@ -178,12 +178,14 @@ export function CanvasSystemStatus() {
             <button
                 type="button"
                 data-onboarding="system-status"
-                className="flex h-8 items-center gap-1.5 rounded-lg px-2 text-[11px] transition-colors hover:bg-black/5 dark:hover:bg-white/10"
+                className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-[11px] transition-colors hover:bg-black/5 dark:hover:bg-white/10"
                 style={{ color: theme.node.muted, background: "transparent" }}
-                title={stats && !stats.comfy.reachable ? "ComfyUI 未连接，点击查看修复操作" : "查看显存、内存与 ComfyUI 状态"}
+                aria-label="释放 GPU / 系统资源"
+                title={stats && !stats.comfy.reachable ? "ComfyUI 未连接，点击查看修复操作" : "释放 GPU 显存、清理内存或查看 ComfyUI 状态"}
                 onClick={() => setOpen(true)}
             >
                 <Gauge className="size-3.5" />
+                <span>释放 GPU</span>
                 {stats && !stats.comfy.reachable ? <span style={{ color: "#dc2626" }}>ComfyUI 离线 · 点击修复</span> : null}
                 <span>{gpu ? `显存 ${vramGb(gpu.memoryUsedMb)}/${vramGb(gpu.memoryTotalMb)}G` : "显存 --"}</span>
                 <span className="hidden opacity-40 lg:inline">·</span>

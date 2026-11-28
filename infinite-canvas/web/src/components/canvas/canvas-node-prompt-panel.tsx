@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, ChevronRight, LoaderCircle, Maximize2, ScanText, Sparkles, Square, X } from "lucide-react";
+import { ArrowUp, Box, ChevronRight, LoaderCircle, Maximize2, ScanText, Sparkles, Square, X } from "lucide-react";
 import { Button, message, Modal, Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
 
@@ -16,7 +16,8 @@ import { CanvasNodeType, type CanvasGenerationMode, type CanvasNodeData, isAudio
 import { normalizeAudioModeValue, normalizeAudioSeedValue, normalizeMusicDurationValue, audioModeForModel, audioModelForMode } from "@/lib/audio-generation";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { resolveCanvasReferenceImages } from "@/lib/canvas/canvas-resource-references";
-import { requestImageCaption, requestImagePromptOptimize, requestPromptOptimize, type ImageCaptionEngine } from "@/services/api/image";
+import { requestImageCaption, requestImagePromptOptimize, type ImageCaptionEngine } from "@/services/api/image";
+import type { PrepareOptimization } from "@/pages/canvas/hooks/use-prompt-optimize-task";
 import { resolvePromptOptimizeTaskType } from "@/lib/canvas/prompt-optimize-mode";
 import { localGatewayRoot } from "@/services/api/image";
 import { videoModelForWorkflow, videoModelModePatch, baseVideoWorkflowId, resolveVideoWorkflowMode } from "@/lib/canvas/video-model-mode";
@@ -36,6 +37,8 @@ type CanvasNodePromptPanelProps = {
     onConfigChange: (nodeId: string, patch: Partial<CanvasNodeData["metadata"]>) => void;
     onGenerate: (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => void;
     onStop: (nodeId: string) => void;
+    onStartPromptOptimization: (nodeId: string, config?: AiConfig, prepare?: PrepareOptimization, source?: string) => Promise<void>;
+    onStopPromptOptimization: (nodeId: string) => Promise<void>;
     mentionReferences?: CanvasResourceReference[];
     nodes: CanvasNodeData[];
     connectedNodes?: CanvasNodeData[];
@@ -45,10 +48,12 @@ type CanvasNodePromptPanelProps = {
     onOpenMaskEditor?: (nodeId: string) => void;
     onOpenOutpaintEditor?: (nodeId: string) => void;
     onOpenMossLayoutEditor?: (nodeId: string) => void;
+    /** 图片卡上的「转 3D」：与工具栏 to3d 同一入口，打开人物/物体、场景、全景背景三选一。 */
+    onTo3D?: (nodeId: string) => void;
     modeOverride?: CanvasNodeGenerationMode; // Plugin nodes set their generation type through useBuiltinPanel.mode.
 };
 
-export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, onConfigChange, onGenerate, onStop, mentionReferences = [], connectedNodes = [], onDisconnectReference, onStartReferenceSelection, onImageSettingsOpenChange, onOpenMaskEditor, onOpenOutpaintEditor, onOpenMossLayoutEditor, modeOverride }: CanvasNodePromptPanelProps) {
+export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, onConfigChange, onGenerate, onStop, onStartPromptOptimization, onStopPromptOptimization, mentionReferences = [], connectedNodes = [], onDisconnectReference, onStartReferenceSelection, onImageSettingsOpenChange, onOpenMaskEditor, onOpenOutpaintEditor, onOpenMossLayoutEditor, onTo3D, modeOverride }: CanvasNodePromptPanelProps) {
     const { t } = useTranslation();
     const globalConfig = useEffectiveConfig();
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
@@ -120,7 +125,8 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
     const textOnlyImageMode = isImage && (imageModeValue === "t2i" || (!imageModeValue && workflowId === "image-qwen21"));
     const usesImageReferences = textOnlyImageMode ? false : imageInputLimit === undefined ? !isH3T2V : imageInputLimit > 0;
     const optimizeStatus = node.metadata?.promptOptimizeStatus;
-    const optimizeRunning = optimizeStatus === "running";
+    const optimizeRunning = optimizeStatus === "running" || optimizeStatus === "queued" || optimizeStatus === "cancelling";
+    const optimizeCancelling = optimizeStatus === "cancelling";
     const optimizeResult = node.metadata?.promptOptimizePrompt || "";
     const optimizeError = node.metadata?.promptOptimizeError || "";
     const originalPrompt = node.metadata?.promptOptimizeSource?.trim() || "";
@@ -318,6 +324,11 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
     };
 
     const optimizePrompt = async () => {
+        if (node.metadata?.promptOptimizeTaskId && !node.metadata.promptOptimizeTaskNotFound) {
+            setOptimizeOptionsOpen(false);
+            await onStartPromptOptimization(node.id);
+            return;
+        }
         const text = draft.trim();
         if (!text || optimizeRunning) return;
         commitPrompt(draft);
@@ -332,28 +343,15 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
             return;
         }
         setOptimizeOptionsOpen(false);
-        const controller = new AbortController();
-        registerPromptOptimizeJob(node.id, controller);
-        onConfigChange(node.id, { promptOptimizeStatus: "running", promptOptimizeKind: "h3", promptOptimizeSource: originalPrompt || text, promptOptimizePrompt: undefined, promptOptimizeError: undefined });
-        try {
+        await onStartPromptOptimization(node.id, config, async (signal) => {
             const images = defaults.selectedRefs.length ? await resolveCanvasReferenceImages(defaults.selectedRefs, nodes) : [];
-            const result = await requestPromptOptimize(config, {
-                prompt: text,
-                mode: defaults.taskType,
-                duration: defaults.duration,
-                referenceNote: defaults.referenceNote,
-                language: optimizeLanguage,
-                images,
-                engine: optimizeEngine,
-                cloud: optimizeEngine === "cloud" ? cloud : undefined,
-            }, { signal: controller.signal });
-            onConfigChange(node.id, { promptOptimizeStatus: "done", promptOptimizePrompt: result.prompt });
-        } catch (error) {
-            if (controller.signal.aborted) clearOptimizePreview();
-            else onConfigChange(node.id, { promptOptimizeStatus: "error", promptOptimizeError: error instanceof Error ? error.message : t("canvas.promptPanel.optimizeFailed") });
-        } finally {
-            releasePromptOptimizeJob(node.id, controller);
-        }
+            signal.throwIfAborted();
+            return {
+                prompt: text, mode: defaults.taskType, duration: defaults.duration,
+                referenceNote: defaults.referenceNote, language: optimizeLanguage,
+                images, engine: optimizeEngine, cloud: optimizeEngine === "cloud" ? cloud : undefined,
+            };
+        }, text);
     };
 
     const optimizeImagePrompt = async () => {
@@ -395,6 +393,7 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
     };
 
     useEffect(() => {
+        if (node.metadata?.promptOptimizeKind === "h3" || node.metadata?.promptOptimizeTaskId) return;
         if (node.metadata?.promptOptimizeStatus !== "running" || hasPromptOptimizeJob(node.id)) return;
         clearOptimizePreview();
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -405,6 +404,7 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
     };
 
     const clearOptimizePreview = () => {
+        if ((canOptimizeVideo && optimizeRunning) || node.metadata?.promptOptimizeTaskId) return;
         // 原手打提示词不随预览关闭/生成清理；只有下一次优化才会覆盖。
         onConfigChange(node.id, {
             promptOptimizeStatus: undefined,
@@ -415,8 +415,12 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
     };
 
     const stopOptimize = () => {
+        if (canOptimizeVideo) {
+            void onStopPromptOptimization(node.id);
+            return;
+        }
         abortPromptOptimizeJob(node.id);
-        clearOptimizePreview();
+        onConfigChange(node.id, { promptOptimizeStatus: undefined, promptOptimizeKind: undefined, promptOptimizeError: undefined });
     };
 
     const captionPrompt = async () => {
@@ -511,17 +515,18 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                         <Button type="text" className="!h-8 !w-8 !min-w-8 shrink-0 !rounded-full !bg-transparent !p-0" style={{ color: theme.node.text }} icon={<Maximize2 className="size-3.5" />} onClick={openExpandedEditor} aria-label={t("canvas.promptPanel.expandEditor")} />
                     </Tooltip>
                     {canOptimizeVideo ? (
-                        <Tooltip title={t("canvas.promptPanel.optimizeHint")}>
+                        <Tooltip title={t(optimizeRunning ? "canvas.promptPanel.optimizeStop" : "canvas.promptPanel.optimizeHint")}>
                             <Button
                                 type="text"
+                                danger={optimizeRunning}
                                 className="!h-8 shrink-0 !rounded-full !px-2 text-xs"
-                                style={{ color: theme.node.text }}
-                                icon={optimizeRunning ? <LoaderCircle className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5" />}
-                                disabled={!canOptimize}
-                                onClick={() => (optimizeOptionsOpen ? setOptimizeOptionsOpen(false) : openOptimizeOptions())}
-                                aria-label={t("canvas.promptPanel.optimize")}
+                                style={{ color: optimizeRunning ? undefined : theme.node.text }}
+                                icon={optimizeRunning ? <Square className="size-3.5" /> : <Sparkles className="size-3.5" />}
+                                disabled={optimizeCancelling || (!optimizeRunning && !canOptimize)}
+                                onClick={() => optimizeRunning ? stopOptimize() : (optimizeOptionsOpen ? setOptimizeOptionsOpen(false) : openOptimizeOptions())}
+                                aria-label={t(optimizeRunning ? "canvas.promptPanel.optimizeStop" : "canvas.promptPanel.optimize")}
                             >
-                                {optimizeRunning ? t("canvas.promptPanel.optimizing") : t("canvas.promptPanel.optimize")}
+                                {t(optimizeCancelling ? "canvas.promptPanel.optimizeStopping" : optimizeRunning ? "canvas.promptPanel.optimizeStop" : "canvas.promptPanel.optimize")}
                             </Button>
                         </Tooltip>
                     ) : null}
@@ -558,6 +563,21 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                                 onOpenOutpaintEditor={() => onOpenOutpaintEditor?.(node.id)}
                                 onOpenMossLayoutEditor={() => onOpenMossLayoutEditor?.(node.id)}
                             />
+                            {/* 有图的图片卡直接给「转 3D」，不用再去悬浮工具栏找；点击仍是三选一弹窗。 */}
+                            {hasImageContent && onTo3D ? (
+                                <Tooltip title={t("canvas.imageTools.to3dTitle")}>
+                                    <Button
+                                        type="text"
+                                        className="!h-10 shrink-0 !rounded-full !px-3 text-xs"
+                                        style={{ color: theme.node.text }}
+                                        icon={<Box className="size-3.5" />}
+                                        onClick={() => onTo3D(node.id)}
+                                        aria-label={t("canvas.imageTools.to3d")}
+                                    >
+                                        {t("canvas.imageTools.to3d")}
+                                    </Button>
+                                </Tooltip>
+                            ) : null}
                         </>
                     ) : mode === "video" ? (
                         <>
@@ -719,7 +739,7 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                 const previewRunning = mode === "text" ? captionRunning : optimizeRunning;
                 const previewPrompt = mode === "text" ? captionResult : optimizeResult;
                 const previewError = mode === "text" ? captionError : optimizeError;
-                const previewVisible = Boolean(previewRunning || previewPrompt || previewError) && !(mode !== "text" && optimizeOptionsOpen);
+                const previewVisible = Boolean(previewRunning || previewPrompt || previewError || optimizeStatus === "cancelled") && !(mode !== "text" && optimizeOptionsOpen);
                 if (!previewVisible) return null;
                 const clearPreview = () => {
                     if (mode === "text") clearCaptionPreview();
@@ -740,17 +760,25 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                                 else clearPreview();
                             }}
                             aria-label={t(mode === "text" && captionRunning ? "canvas.promptPanel.captionStop" : "canvas.promptPanel.optimizeCancel")}
+                            disabled={mode !== "text" && optimizeCancelling}
                         />
                     </div>
                     {previewRunning ? (
                         <div className="flex items-center gap-2 text-xs opacity-70">
                             <LoaderCircle className="size-3.5 animate-spin" />
-                            <span>{t(mode === "text" ? "canvas.promptPanel.captioning" : "canvas.promptPanel.optimizing")}</span>
+                            <span>{t(mode === "text" ? "canvas.promptPanel.captioning" : optimizeCancelling ? "canvas.promptPanel.optimizeStopping" : optimizeStatus === "queued" ? "canvas.promptPanel.optimizeQueued" : "canvas.promptPanel.optimizing")}</span>
+                        </div>
+                    ) : null}
+                    {optimizeStatus === "cancelled" ? <div className="text-xs opacity-70">{t("canvas.promptPanel.optimizeStopped")}</div> : null}
+                    {mode !== "text" && node.metadata?.promptOptimizeTaskId && !previewRunning ? (
+                        <div className="mt-1 flex gap-2">
+                            <Button size="small" onClick={() => void optimizePrompt()}>{t("canvas.promptPanel.optimizeResume")}</Button>
+                            <Button size="small" danger onClick={stopOptimize}>{t("canvas.promptPanel.optimizeStop")}</Button>
                         </div>
                     ) : null}
                     {previewError ? <div className="text-xs text-[#ef4444]">{previewError}</div> : null}
                     {mode !== "text" && originalPrompt ? <OriginalPromptDisclosure text={originalPrompt} label={t("canvas.promptPanel.originalPrompt")} hint={t("canvas.promptPanel.originalPromptHint")} theme={theme} /> : null}
-                    {previewPrompt ? (
+                    {previewPrompt && !previewRunning && !node.metadata?.promptOptimizeTaskId ? (
                         <>
                             <textarea
                                 readOnly
@@ -791,7 +819,7 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                 </div>
                 );
             })()}
-            {mode !== "text" && originalPrompt ? (
+            {mode !== "text" && originalPrompt && (optimizeOptionsOpen || !(optimizeRunning || optimizeResult || optimizeError || optimizeStatus === "cancelled")) ? (
                 <OriginalPromptDisclosure key={`${node.id}:${originalPrompt}`} text={originalPrompt} label={t("canvas.promptPanel.originalPrompt")} hint={t("canvas.promptPanel.originalPromptHint")} theme={theme} />
             ) : null}
             <Modal title={t("canvas.promptPanel.editorTitle")} open={expanded} centered width={760} footer={null} onCancel={() => { commitPrompt(); setExpanded(false); }} destroyOnHidden>

@@ -10,6 +10,7 @@
  * 所以这里的每一步只负责一层，正文按章单独请求。
  */
 import { cloudChat } from "./prompt-optimizer.js";
+import { resolveLocalLlmModel } from "./local-llm.js";
 
 const MAX_IDEA_CHARS = 6000;
 
@@ -176,7 +177,7 @@ function chapterBodyPrompt({ idea, structure, volume, chapter, context, targetWo
   };
 }
 
-export function createNovelAi({ logger, comfy = null, localModel = "Qwen3.5-9B-Q4_K_M.gguf" } = {}) {
+export function createNovelAi({ logger, comfy = null, localModel } = {}) {
   /**
    * 本地 llama.cpp 推理。
    *
@@ -187,10 +188,11 @@ export function createNovelAi({ logger, comfy = null, localModel = "Qwen3.5-9B-Q
     if (!comfy) {
       throw new NovelAiError("本地生成不可用：网关没有连接 ComfyUI", { status: 503, code: "novel_ai_no_comfy" });
     }
+    const selectedModel = await resolveLocalLlmModel(localModel);
     const workflow = {
       "1": {
         class_type: "llama_cpp_model_loader",
-        inputs: { model: localModel, mmproj: "None", chat_handler: "None", n_ctx: 16384, vram_limit: -1, image_min_tokens: 0, image_max_tokens: 0, load_mtp: false },
+        inputs: { model: selectedModel, mmproj: "None", chat_handler: "None", n_ctx: 16384, vram_limit: -1, image_min_tokens: 0, image_max_tokens: 0, load_mtp: false },
         _meta: { title: "Novel LLM" },
       },
       // 必须显式挂 parameters：不挂时 max_tokens 用节点默认值 1024，

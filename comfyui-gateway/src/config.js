@@ -62,7 +62,7 @@ export function loadConfig(overrides = {}) {
     workflowDir: path.resolve(overrides.workflowDir ?? process.env.WORKFLOW_DIR ?? path.join(rootDir, "workflows")),
     canvasDist: path.resolve(overrides.canvasDist ?? process.env.CANVAS_DIST ?? path.join(appRoot, "infinite-canvas", "web", "dist")),
     dataDir: path.resolve(overrides.dataDir ?? process.env.DATA_DIR ?? path.join(rootDir, "data")),
-    outputDir: path.resolve(overrides.outputDir ?? process.env.OUTPUT_DIR ?? path.join(rootDir, "data", "outputs")),
+    outputDir: path.resolve(overrides.outputDir ?? process.env.OUTPUT_DIR ?? path.join(overrides.dataDir ?? process.env.DATA_DIR ?? path.join(rootDir, "data"), "outputs")),
     publicBaseUrl: (publicBaseUrlRaw || `http://${host}:${port}`).replace(/\/+$/, ""),
     publicBaseUrlExplicit: Boolean(publicBaseUrlRaw),
     launcherControlUrl: String(overrides.launcherControlUrl ?? process.env.LAUNCHER_CONTROL_URL ?? "").replace(/\/+$/, ""),

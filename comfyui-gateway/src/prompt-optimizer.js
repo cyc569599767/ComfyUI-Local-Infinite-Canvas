@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { applyModelAliases } from "./runner.js";
+import { applyLocalLlmSettings } from "./local-llm.js";
 import { ensureSpeakerTags } from "./speaker-tags.js";
 import { deepClone, sleep, truncate } from "./util.js";
 import { requestAgentCloudJson } from "./agent-cloud.js";
@@ -345,6 +347,38 @@ function cloudErrorId(value, apiKey) {
     && (!apiKey || !value.includes(apiKey)) && !/^sk-/i.test(value) ? value : undefined;
 }
 
+function cloudInvalidResponseError(response, responseKind, apiKey, data) {
+  const requestId = cloudErrorId(response.headers.get("x-request-id"), apiKey)
+    || cloudErrorId(response.headers.get("request-id"), apiKey)
+    || cloudErrorId(data?.request_id, apiKey);
+  const hints = {
+    "text/event-stream": "上游返回了 SSE 流式响应，但本次请求要求非流式 JSON；请检查服务端或代理是否忽略 stream:false，并确认接口支持非流式响应。",
+    "text/html": "上游返回了 HTML 网页而非模型响应；请检查 Base URL 是否指向 API 接口，以及登录验证或反向代理配置。",
+    malformed_json: "上游没有返回可解析的 JSON 响应；请检查 API 服务和反向代理日志，确认响应完整且为非流式 JSON。",
+    invalid_envelope: "上游 JSON 不是有效的 Chat Completions 响应，或包含错误信息；请检查所选协议与接口是否匹配，并联系服务方核对日志。",
+  };
+  // 只保留有限元数据，不回显响应正文、解析错误、URL、密钥或上游错误文案。
+  return new PromptOptimizeError(`云端 API 响应无效：${hints[responseKind]}`, {
+    status: 502,
+    code: "cloud_api_invalid_response",
+    details: { upstreamStatus: response.status, responseKind, ...(requestId ? { requestId } : {}) },
+  });
+}
+
+function isCloudChatEnvelope(data) {
+  const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!object(data) || data.error != null || !Array.isArray(data.choices) || !data.choices.length) return false;
+  const choice = data.choices[0];
+  if (!object(choice) || !object(choice.message)) return false;
+  if (choice.finish_reason != null && typeof choice.finish_reason !== "string") return false;
+  const { content } = choice.message;
+  // 空正文或 null 仍是有效响应；是否截断、拒绝或没有输出交给调用方判断。
+  return content === null || typeof content === "string" || (Array.isArray(content) && content.every((part) => (
+    typeof part === "string" || (object(part) && (typeof part.text === "string"
+      || (part.type === "refusal" && typeof part.refusal === "string")))
+  )));
+}
+
 function cloudHttpError({ response, data, apiKey, maxTokens, temperatureSent, imageCount }) {
   const upstreamRequestId = cloudErrorId(response.headers.get("x-request-id"), apiKey)
     || cloudErrorId(response.headers.get("request-id"), apiKey)
@@ -387,6 +421,13 @@ export async function cloudChat({ system, userText, images = [], cloud = {}, sig
       } }, { signal });
       return { content: cloudContent(data), finishReason: cloudFinishReason(data), model, elapsedMs: Date.now() - started };
     } catch (error) {
+      if (error?.code === "upstream_status" && /限流/.test(String(error?.message || ""))) {
+        throw new PromptOptimizeError("云端 API 请求失败：上游限流（HTTP 429）", {
+          status: 502,
+          code: "cloud_api_failed",
+          details: { upstreamStatus: 429 },
+        });
+      }
       throw new PromptOptimizeError("云端 API 请求失败，请检查所选协议、模型和服务配置", { status: error?.status || 502, code: error?.code || "cloud_api_failed" });
     }
   }
@@ -435,12 +476,24 @@ export async function cloudChat({ system, userText, images = [], cloud = {}, sig
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
+    const contentType = (response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    if (response.ok && ["text/event-stream", "text/html"].includes(contentType)) {
+      // 不等 SSE 流结束，更不能把流式片段悄悄当成 JSON；及时释放上游连接。
+      void response.body?.cancel().catch(() => {});
+      throw cloudInvalidResponseError(response, contentType, apiKey);
+    }
     const text = await response.text();
+    if (response.ok && /^\s*<(?:!doctype\s+html\b|html\b|head\b|body\b)/i.test(text)) {
+      throw cloudInvalidResponseError(response, "text/html", apiKey);
+    }
     let data = null;
     try {
-      data = text ? JSON.parse(text) : null;
+      data = JSON.parse(text);
     } catch {
-      data = null;
+      if (response.ok) throw cloudInvalidResponseError(response, "malformed_json", apiKey);
+    }
+    if (response.ok && !isCloudChatEnvelope(data)) {
+      throw cloudInvalidResponseError(response, "invalid_envelope", apiKey, data);
     }
     return { response, text, data };
   };
@@ -532,14 +585,17 @@ async function cloudOptimizeImage({ prompt, mode, language, imageCount = 0, clou
   return { prompt: result, mode, provider: "cloud", model, elapsedMs };
 }
 
-export function createPromptOptimizer({ config, comfy, logger, modelAliasFor = null, userModelAliasFor = null, loaderSpecs = undefined }) {
-  // 反推/优化提交的是打包模板，模型名写死在模板里；必须和出图路径一样套别名。
+export function createPromptOptimizer({ config, comfy, logger, modelAliasFor = null, userModelAliasFor = null, loaderSpecs = undefined, localLlmSettings = null }) {
+  // 全局配置最后应用，避免旧模板和模糊别名覆盖用户显式选择。
+  function withLocalLlm(workflow) {
+    return applyLocalLlmSettings(workflow, typeof localLlmSettings === "function" ? localLlmSettings() : localLlmSettings);
+  }
   // loaderSpecs 允许传 getter：网关启动扫描可能还没完成，不能拿旧快照。
   function withAliases(workflow) {
     const specs = typeof loaderSpecs === "function" ? loaderSpecs() : loaderSpecs;
     const aliased = applyModelAliases(workflow, modelAliasFor, specs);
     if (aliased !== workflow) logger?.info?.("提示词优化/反推模板已应用模型别名");
-    return aliased;
+    return withLocalLlm(aliased);
   }
   const workflowPath = path.join(config.rootDir, "prompts", "h3-prompt-enhance.json");
   const imageWorkflowPath = path.join(config.rootDir, "prompts", "image-prompt-enhance.json");
@@ -569,7 +625,8 @@ export function createPromptOptimizer({ config, comfy, logger, modelAliasFor = n
     return deepClone(captionTemplate);
   }
 
-  async function optimize({ prompt, mode, duration, referenceNote, language, uploadedImages = [], cloudImages = [], imageCount = 0, signal, engine = "local", cloud = {} }) {
+  async function optimize({ prompt, mode, duration, referenceNote, language, uploadedImages = [], cloudImages = [], imageCount = 0, signal, onProgress, engine = "local", cloud = {} }) {
+    if (signal?.aborted) throw new PromptOptimizeError("提示词优化已取消", { status: 400, code: "cancelled" });
     const text = String(prompt || "").trim();
     if (!text) throw new PromptOptimizeError("缺少提示词", { status: 400, code: "missing_prompt" });
     if (text.length > 8000) throw new PromptOptimizeError("提示词过长", { status: 400, code: "prompt_too_long" });
@@ -582,6 +639,7 @@ export function createPromptOptimizer({ config, comfy, logger, modelAliasFor = n
 
     if (String(engine || "local").toLowerCase() === "cloud") {
       const cloudResult = await cloudOptimize({ prompt: text, mode: taskType, duration: optimizeSeconds, referenceNote, language: outputLanguage, uploadedImages: images, cloudImages: cloudImages.slice(0, 8), imageCount, cloud, signal });
+      signal?.throwIfAborted();
       return { ...cloudResult, prompt: ensureFrameAlignmentPrompt(cloudResult.prompt, taskType, optimizeSeconds) };
     }
 
@@ -615,36 +673,53 @@ export function createPromptOptimizer({ config, comfy, logger, modelAliasFor = n
 
     // Only explicit user aliases are allowed for this LLM / vision pair. A fuzzy
     // Qwen3.8 mmproj match for the Qwen3.5 model is not a compatible replacement.
-    const selectedWorkflow = applyModelAliases(workflow, userModelAliasFor, [
+    const selectedWorkflow = withLocalLlm(applyModelAliases(workflow, userModelAliasFor, [
       { classType: "llama_cpp_model_loader", input: "model" },
       ...(images.length ? [{ classType: "llama_cpp_model_loader", input: "mmproj" }] : []),
-    ]);
+    ]));
     if (signal?.aborted) throw new PromptOptimizeError("提示词优化已取消", { status: 400, code: "cancelled" });
     const objectInfo = await comfy.objectInfo({ signal });
+    signal?.throwIfAborted();
     validateLocalH3Workflow(selectedWorkflow, objectInfo, { hasImages: images.length > 0 });
     const started = Date.now();
-    const submitted = await comfy.submit(selectedWorkflow, { signal });
+    let submitted;
+    try {
+      submitted = await comfy.submit(selectedWorkflow, { signal });
+    } catch (error) {
+      // 提交已发出但响应被中止时，不能据此断言 ComfyUI 没有开始执行。
+      if (signal?.aborted) {
+        throw new PromptOptimizeError("提示词任务取消失败：未知 promptId，无法确认取消，请检查 ComfyUI 队列", {
+          status: 502, code: "prompt_optimize_cancel_failed", details: { reason: "prompt_id_unknown" },
+        });
+      }
+      throw error;
+    }
     const promptId = submitted.promptId;
     let running = true;
     let cancelPromise = null;
     const cancel = () => {
       if (!running) return Promise.resolve();
-      if (!cancelPromise) cancelPromise = typeof comfy.cancel === "function" ? comfy.cancel(promptId) : comfy.interrupt(promptId);
+      if (!cancelPromise) cancelPromise = Promise.resolve().then(() => {
+        if (!promptId) throw new Error("未知 promptId，无法确认取消");
+        return typeof comfy.cancel === "function" ? comfy.cancel(promptId) : comfy.interrupt(promptId);
+      });
       return cancelPromise;
     };
     const onAbort = () => {
-      void cancel();
+      // 主流程等待同一个取消请求，事件回调不能产生未处理拒绝。
+      void cancel().catch(() => {});
     };
     if (signal) signal.addEventListener("abort", onAbort, { once: true });
     try {
+      // 提交响应迟于取消到达时，仍先保留已知 ID，供取消失败后重试。
+      onProgress?.({ promptId, progress: 0.1 });
+      signal?.throwIfAborted();
       const deadline = Date.now() + 180000;
       let history = null;
       while (Date.now() < deadline) {
-        if (signal?.aborted) {
-          await cancel();
-          throw new PromptOptimizeError("提示词优化已取消", { status: 400, code: "cancelled" });
-        }
-        history = await comfy.history(promptId);
+        signal?.throwIfAborted();
+        history = await comfy.history(promptId, { signal });
+        signal?.throwIfAborted();
         const failure = historyError(history);
         if (failure) {
           running = false;
@@ -655,7 +730,7 @@ export function createPromptOptimizer({ config, comfy, logger, modelAliasFor = n
           });
         }
         if (historyCompleted(history)) break;
-        await sleep(1000);
+        await delay(config.pollIntervalMs || 1000, undefined, { signal });
       }
       running = false;
       if (!historyCompleted(history)) {
@@ -686,6 +761,17 @@ export function createPromptOptimizer({ config, comfy, logger, modelAliasFor = n
         provider: "local",
         speakerTags: { fixed: speaker.fixed, issues: speaker.issues },
       };
+    } catch (error) {
+      if (!signal?.aborted) throw error;
+      try {
+        await cancel();
+      } catch {
+        throw new PromptOptimizeError("提示词任务取消失败，请检查 ComfyUI 队列", {
+          status: 502, code: "prompt_optimize_cancel_failed",
+          details: { promptId: promptId || null, ...(!promptId ? { reason: "prompt_id_unknown" } : {}) },
+        });
+      }
+      throw new PromptOptimizeError("提示词优化已取消", { status: 400, code: "cancelled" });
     } finally {
       running = false;
       signal?.removeEventListener("abort", onAbort);

@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 import type { CanvasNodeData, CanvasNodeImage } from "../src/types/canvas";
 
 const values = new Map<string, string>();
@@ -16,8 +16,75 @@ afterAll(() => {
     else Reflect.deleteProperty(globalThis, "localStorage");
 });
 
-const { clearStaleNodeErrors, resetInterruptedGeneration } = await import("../src/lib/canvas/canvas-generation-helpers");
+const { clearStaleNodeErrors, resetInterruptedGeneration, hasResumableModel3DTask, hasResumableVideoTask } = await import("../src/lib/canvas/canvas-generation-helpers");
+const { applyModel3DTaskResult } = await import("../src/lib/canvas/model3d");
 const { removeBatchImage } = await import("../src/lib/canvas/canvas-node-factory");
+
+test("3D refresh keeps both IDOL and MoGe task IDs and timers for query-only recovery", () => {
+    for (const engine of ["idol", "moge"] as const) {
+        const node: CanvasNodeData = { ...imageNode(), type: "model3d", metadata: { status: "loading", model3dTaskId: "model3d_test", model3dEngine: engine, generationStartedAt: 1234 } };
+        const [restored] = clearStaleNodeErrors(resetInterruptedGeneration([node]));
+        expect(restored.metadata?.status).toBe("loading");
+        expect(restored.metadata?.model3dTaskId).toBe("model3d_test");
+        expect(restored.metadata?.generationStartedAt).toBe(1234);
+        expect(hasResumableModel3DTask(restored)).toBe(true);
+    }
+});
+
+test("transient 3D query failures retain the reference; explicit stop is not resumed", () => {
+    const node: CanvasNodeData = { ...imageNode(), type: "model3d", metadata: { status: "error", model3dTaskId: "model3d_test", errorDetails: "offline" } };
+    expect(hasResumableModel3DTask(clearStaleNodeErrors([node])[0])).toBe(true);
+    expect(hasResumableModel3DTask({ ...node, metadata: { ...node.metadata, status: "idle" } })).toBe(false);
+    expect(hasResumableModel3DTask({ ...node, metadata: { status: "error" } })).toBe(false);
+});
+
+test("completed 3D result fills the original card and clears task reference without needing preview", () => {
+    const node: CanvasNodeData = { ...imageNode(), type: "model3d", metadata: { status: "loading", model3dTaskId: "model3d_test" } };
+    const result = applyModel3DTaskResult(node, { engine: "idol", taskId: "model3d_test", modelUrl: "/files/test.ply", modelBytes: 42, fileName: "test.ply", mode: "synthetic", seed: 10 });
+    expect(result.id).toBe(node.id);
+    expect(result.metadata?.model3d).toMatchObject({ url: "/files/test.ply", format: "ply" });
+    expect(result.metadata?.status).toBe("success");
+    expect(result.metadata?.model3dTaskId).toBeUndefined();
+    expect(hasResumableModel3DTask(result)).toBe(false);
+    const scene = applyModel3DTaskResult(node, { engine: "moge", taskId: "model3d_test", modelUrl: "/files/test.glb", modelBytes: 42, fileName: "test.glb", resolution: 6 });
+    expect(scene.metadata?.model3d?.format).toBe("glb");
+});
+
+test("video refresh remains queryable while legacy synchronous 3D retains interruption warning", () => {
+    const video: CanvasNodeData = { ...imageNode(), type: "video", metadata: { status: "loading", videoTaskId: "video_test" } };
+    expect(hasResumableVideoTask(resetInterruptedGeneration([video])[0])).toBe(true);
+    const legacy: CanvasNodeData = { ...imageNode(), type: "model3d", metadata: { status: "loading" } };
+    expect(resetInterruptedGeneration([legacy])[0].metadata?.status).toBe("error");
+});
+
+test("task reference flush waits for storage completion without the 400ms debounce", async () => {
+    const { localForageStorage } = await import("../src/lib/localforage-storage");
+    const { flushCanvasStore, useCanvasStore } = await import("../src/stores/canvas/use-canvas-store");
+    const state = useCanvasStore.getState();
+    const writes: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const spy = spyOn(localForageStorage, "setItem").mockImplementation(async (_key, value) => { writes.push(value); await gate; });
+    try {
+        const id = state.createProject("刷新恢复测试");
+        useCanvasStore.getState().updateProject(id, { nodes: [{ ...imageNode(), type: "model3d", metadata: { status: "loading", model3dTaskId: "model3d_flush" } }] });
+        let finished = false;
+        const flushed = flushCanvasStore().then(() => { finished = true; });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(finished).toBe(false);
+        expect(writes).toHaveLength(1);
+        expect(JSON.parse(writes[0]).state.projects.find((p: { id: string }) => p.id === id).nodes[0].metadata.model3dTaskId).toBe("model3d_flush");
+        release();
+        await flushed;
+        expect(finished).toBe(true);
+    } finally {
+        release();
+        useCanvasStore.getState().replaceProjects(state.projects, state.deletedProjects);
+        await flushCanvasStore();
+        spy.mockRestore();
+    }
+});
 
 function image(id: string): CanvasNodeImage {
     return { id, status: "success", content: `blob:${id}`, storageKey: `image:${id}`, naturalWidth: id === "one" ? 100 : 200, naturalHeight: 50, bytes: 12, mimeType: "image/png" };

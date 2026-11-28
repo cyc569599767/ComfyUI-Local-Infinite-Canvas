@@ -103,5 +103,23 @@ function installComfyMediaHeaderPolicy(contentSession, getComfyUrl) {
   });
 }
 
+// Keep only the known service origin when restoring a crashed renderer. Retain
+// its route and query in memory, but never put query/fragment credentials in logs.
+function rendererRecoveryUrl(value, serviceUrl, fallback) {
+  try {
+    const url = new URL(value);
+    if (isAllowedNavigation(url.href, new Set([serviceUrl]))) return url.href;
+  } catch { /* No usable document was loaded. */ }
+  return fallback;
+}
+
+function rendererFailureDiagnostic(page, details = {}, lastUrl = '') {
+  let location = '';
+  try { const url = new URL(lastUrl); location = `${url.origin}${url.pathname}`; } catch { /* do not log raw URLs */ }
+  const exitCode = Number.isInteger(details.exitCode) ? details.exitCode : null;
+  return { page, reason: String(details.reason || 'unknown').slice(0, 80), exitCode,
+    exitCodeHex: exitCode === null ? null : `0x${(exitCode >>> 0).toString(16).padStart(8, '0')}`, location };
+}
+
 module.exports = { originOf, isSessionRequest, isAllowedNavigation, isExternalLink, resolveGatewayAssetUrl, sessionResponse,
-  normalizeMediaDisposition, normalizeComfyMediaHeaders, installComfyMediaHeaderPolicy };
+  normalizeMediaDisposition, normalizeComfyMediaHeaders, installComfyMediaHeaderPolicy, rendererRecoveryUrl, rendererFailureDiagnostic };

@@ -1,4 +1,62 @@
 import { beforeEach, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import ts from 'typescript';
+
+const panelSource = readFileSync(new URL('../src/components/canvas/canvas-side-panel.tsx', import.meta.url), 'utf8');
+const panelAst = ts.createSourceFile('canvas-side-panel.tsx', panelSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+let tabBar: ts.JsxElement | undefined;
+function findTabBar(node: ts.Node) {
+    if (ts.isJsxElement(node) && node.openingElement.attributes.properties.some((attr) => ts.isJsxAttribute(attr) && attr.name.getText(panelAst) === 'data-canvas-panel-tabs')) tabBar = node;
+    ts.forEachChild(node, findTabBar);
+}
+findTabBar(panelAst);
+
+// Evaluate only the actual tab header's mode guards, without mocking the entire canvas.
+function visibleTabKeys(localOnly: boolean) {
+    const keys: string[] = [];
+    function visit(node: ts.Node) {
+        if (ts.isJsxExpression(node) && node.expression) return visit(node.expression);
+        if (ts.isConditionalExpression(node)) {
+            const condition = node.condition.getText(panelAst);
+            if (condition !== 'LOCAL_ONLY' && condition !== '!LOCAL_ONLY') throw new Error(`Unexpected tab guard: ${condition}`);
+            return visit((condition === 'LOCAL_ONLY' ? localOnly : !localOnly) ? node.whenTrue : node.whenFalse);
+        }
+        if (ts.isJsxSelfClosingElement(node) && node.tagName.getText(panelAst) === 'TabButton') {
+            const label = node.attributes.properties.find((attr) => ts.isJsxAttribute(attr) && attr.name.getText(panelAst) === 'label') as ts.JsxAttribute;
+            const expression = (label.initializer as ts.JsxExpression).expression as ts.CallExpression;
+            keys.push((expression.arguments[0] as ts.StringLiteral).text);
+        }
+    }
+    expect(tabBar).toBeDefined();
+    tabBar!.children.forEach(visit);
+    return keys;
+}
+
+for (const localOnly of [true, false]) {
+    test(`画布工作流菜单在${localOnly ? '本地' : '完整'}模式可见且保留原菜单`, () => {
+        expect(visibleTabKeys(localOnly)).toEqual([
+            'canvas.sidePanel.canvas', 'canvas.sidePanel.assets', 'canvas.sidePanel.workflow',
+            ...(!localOnly ? ['canvas.sidePanel.prompts'] : []),
+        ]);
+    });
+}
+
+test('工作流/应用子菜单保持切换、添加卡片和应用铺设回调', () => {
+    expect(panelSource).toContain('onClick={() => setWorkflowSubTab("free")}');
+    expect(panelSource).toContain('onClick={() => setWorkflowSubTab("app")}');
+    expect(panelSource).toContain('workflowSubTab === "free" ? (');
+    expect(panelSource).toContain('onAdd={onAddFreeCard}');
+    expect(panelSource).toContain('onApply={onApplyWorkflowApp}');
+    const zh = readFileSync(new URL('../src/i18n/locales/zh-CN.ts', import.meta.url), 'utf8');
+    expect(zh).toContain('workflowFree: "工作流"');
+    expect(zh).toContain('workflowApp: "应用"');
+});
+
+test('窄侧栏菜单允许换行但单个标签不挤压、不截断', () => {
+    expect(tabBar!.openingElement.getText(panelAst)).toContain('flex-wrap');
+    expect(panelSource).toContain('relative shrink-0 whitespace-nowrap pb-1.5');
+    expect(panelSource).toContain('aria-pressed={active}');
+});
 
 // 「工作流」菜单下的「应用」= 多个工作流组合成的固定功能。
 // 这里锁定数据层与布局规划：读取容错、缺失工作流的处理、卡片摆放坐标。

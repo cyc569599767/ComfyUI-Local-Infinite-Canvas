@@ -69,6 +69,9 @@ export function AgentCreationWorkbenchPanel({ open, nodeId, nodeTitle, project, 
     const status = isRunning ? "running" : interrupted ? "error" : conversation?.status || project?.status || "draft";
     const progress = conversation?.progress || project?.progress;
     const lastError = interrupted ? t("canvas.workbench.agentCreationInterrupted") : conversation ? conversation.lastError : project?.lastError;
+    const storageError = useCreationAgentStore((state) => state.storageError);
+    const storageRetrying = useCreationAgentStore((state) => state.storageRetrying);
+    const retryLocalSave = useCreationAgentStore((state) => state.retryLocalSave);
     const historyRef = useRef<HTMLDivElement>(null);
     const followHistory = useRef(true);
     useEffect(() => {
@@ -190,7 +193,7 @@ export function AgentCreationWorkbenchPanel({ open, nodeId, nodeTitle, project, 
                         </fieldset>
                         <div className="rounded-xl border p-3" style={panel}>
                             <div className="text-xs font-semibold">{t("canvas.workbench.agentCreationAgentSettings")}</div>
-                            <div className="mt-2 flex justify-between gap-2 text-xs"><span>{t("canvas.workbench.agentCreationConfirmLabel")}</span><Switch aria-label={t("canvas.workbench.agentCreationConfirmLabel")} size="small" checked={confirmBeforeApply} onChange={setConfirmBeforeApply} disabled={isRunning} /></div>
+                            <div className="mt-2 flex justify-between gap-2 text-xs"><span>{t("canvas.workbench.agentCreationConfirmLabel")}</span><Switch aria-label={t("canvas.workbench.agentCreationConfirmLabel")} size="small" checked={confirmBeforeApply} onChange={setConfirmBeforeApply} disabled={isRunning || !hydrated} /></div>
                             <div className="mt-1 text-[11px] leading-5" style={muted}>{t("canvas.workbench.agentCreationConfirmHint")}</div>
                             <div className="mt-2 text-[11px] leading-5" style={muted}>{t("canvas.workbench.agentCreationRuntimeHint")}</div>
                         </div>
@@ -204,6 +207,11 @@ export function AgentCreationWorkbenchPanel({ open, nodeId, nodeTitle, project, 
                 <section className="rounded-xl border p-3" style={panel}>
                     <div className="mb-2 flex items-center justify-between gap-2"><span className="text-xs font-medium">{t("canvas.workbench.agentCreationProgressTitle")}</span>{isRunning ? <Loader2 className="size-4 animate-spin" /> : null}</div>
                     <p data-creation-auto-progress className="mb-2 text-[11px] leading-5" style={muted}>{run?.phase === "waiting_media" ? "等待媒体结果，完成后自动推进；期间不重复请求云模型。点击停止可取消后续自动推进。" : "启动一次后按阶段自动推进，无需逐阶段发送继续。生成失败、审批或候选待确认时暂停；退出应用、刷新或切换画布后需手动恢复。"}</p>
+                    {storageError ? <div role="alert" className="mb-2 space-y-2 rounded-lg bg-red-500/10 px-3 py-2 text-xs text-red-500">
+                        <p>{storageError}</p>
+                        <p>检查磁盘和浏览器存储后可重试；仅保存本地历史，不调用云模型或采样。</p>
+                        <Button size="small" aria-label="仅重试本地保存" loading={storageRetrying} disabled={storageRetrying} icon={<Save className="size-3.5" />} onClick={() => { void retryLocalSave().catch(() => {}); }}>仅重试本地保存</Button>
+                    </div> : null}
                     {lastError ? <div className="mb-2 rounded-lg bg-red-500/10 px-3 py-2 text-xs text-red-500">{lastError}</div> : null}
                     <div className="thin-scrollbar max-h-28 overflow-auto whitespace-pre-wrap break-words text-xs leading-5" style={muted}>{progress || t("canvas.workbench.agentCreationNoProgress")}</div>
                 </section>

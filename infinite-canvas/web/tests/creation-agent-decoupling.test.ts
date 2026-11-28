@@ -1,11 +1,12 @@
-import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { CanvasAgentSnapshot, CanvasAgentOp } from "../src/lib/canvas/canvas-agent-ops";
 import type { AgentCreationSeed } from "../src/lib/agent/agent-creation-task";
 
 const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
 Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null, setItem: () => {}, removeItem: () => {} } });
-const { useCreationAgentStore: creation } = await import("../src/stores/use-creation-agent-store");
+const { useCreationAgentStore: creation, flushCreationAgentStore } = await import("../src/stores/use-creation-agent-store");
+const { localForageStorage } = await import("../src/lib/localforage-storage");
 const { useAgentStore: canvas } = await import("../src/stores/use-agent-store");
 const { useConfigStore: config } = await import("../src/stores/use-config-store");
 const { useAgentChatStore: chat } = await import("../src/stores/use-agent-chat-store");
@@ -42,6 +43,7 @@ async function until(check: () => boolean) {
     throw new Error("状态未按预期到达");
 }
 beforeEach(async () => {
+    await flushCreationAgentStore();
     await creation.persist.rehydrate();
     await pipeline.persist.rehydrate();
     pipeline.setState({ hydrated: true, config: defaultCreationPipeline(), files: { "webnovel-writing/SKILL.md": Buffer.from("测试技能正文").toString("base64"), "webnovel-writing/SKILL.cn.md": Buffer.from("测试技能正文").toString("base64") } });
@@ -68,6 +70,109 @@ afterEach(async () => {
 afterAll(() => {
     if (storageDescriptor) Object.defineProperty(globalThis, "localStorage", storageDescriptor);
     else Reflect.deleteProperty(globalThis, "localStorage");
+});
+
+test("流式分轮分析不复制前轮内容，尾增量在完成或停止时保留", async () => {
+    const stream = (reasoning: string, tool = false) => new Response([
+        `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: reasoning } }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ delta: tool ? { tool_calls: [{ index: 0, id: "state-read", function: { name: "canvas_get_state", arguments: "{}" } }] } : { content: "本轮完成" } }] })}\n\n`,
+        "data: [DONE]\n\n",
+    ].join(""), { headers: { "content-type": "text/event-stream" } });
+    const id = startCreationRun(seed());
+    requests[0].resolve(stream("第一轮完整分析", true));
+    await until(() => requests.length === 2);
+    requests[1].resolve(stream("第二轮独立分析"));
+    await until(() => !creation.getState().runs["wb-a"]);
+    const messages = creation.getState().conversationFor("wb-a")!.messages.filter(message => message.role === "assistant");
+    expect(messages.map(message => message.reasoning)).toEqual(["第一轮完整分析", "第二轮独立分析"]);
+    expect(messages.every(message => !message.streamId)).toBe(true);
+    expect(messages.at(-1)!.text).toBe("本轮完成");
+    expect(creation.getState().conversationFor("wb-a")!.id).toBe(id);
+});
+
+for (const ending of ["stop", "stream-error"] as const) {
+    test(`流式${ending}在80ms合并前收尾仍保存最后正文与分析`, async () => {
+        await flushCreationAgentStore();
+        let saved = "";
+        const original = localForageStorage.setItem;
+        const write = spyOn(localForageStorage, "setItem").mockImplementation(async (key, value) => {
+            if (key === "infinite-canvas:creation_agent_store") saved = value;
+            else await original(key, value);
+        });
+        let controller!: ReadableStreamDefaultController<Uint8Array>;
+        const body = new ReadableStream<Uint8Array>({ start(value) { controller = value; } });
+        try {
+            startCreationRun({ ...seed(), userMessage: "讨论当前故事" });
+            requests[0].resolve(new Response(body, { headers: { "content-type": "text/event-stream" } }));
+            controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "尚未定时刷新的分析尾段", content: "完整正文尾段" } }] })}\n\n`));
+            await until(() => Boolean(creation.getState().conversationFor("wb-a")?.messages.some(m => m.role === "assistant")));
+            if (ending === "stop") stopCreationRun("wb-a");
+            else controller.error(new Error("测试流中断"));
+            await until(() => !creation.getState().runs["wb-a"]);
+            await flushCreationAgentStore();
+            const messages = JSON.parse(saved).state.conversations.find((c: { projectNodeId: string }) => c.projectNodeId === "wb-a").messages;
+            expect(messages.find((m: { role: string }) => m.role === "assistant")).toMatchObject({ text: "完整正文尾段", reasoning: "尚未定时刷新的分析尾段" });
+            expect(messages.some((m: { streamId?: string }) => m.streamId)).toBe(false);
+            expect(requests).toHaveLength(1);
+        } finally { write.mockRestore(); }
+    });
+}
+
+test("历史落盘完成前不执行模型工具，失败后不继续请求或采样", async () => {
+    await flushCreationAgentStore();
+    let rejectWrite!: (error: Error) => void;
+    let writeStarted = false;
+    const original = localForageStorage.setItem;
+    const write = spyOn(localForageStorage, "setItem").mockImplementation((key, value) => {
+        if (key !== "infinite-canvas:creation_agent_store") return original(key, value);
+        if (writeStarted) return Promise.reject(new Error("测试存储不可写"));
+        writeStarted = true;
+        return new Promise<void>((_resolve, reject) => { rejectWrite = reject; });
+    });
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+        startCreationRun(seed());
+        requests[0].resolve(tools([{ type: "add_node", id: "must-not-apply", nodeType: "text" }]));
+        await until(() => writeStarted);
+        expect(snapshot.nodes.some(n => n.id === "must-not-apply")).toBe(false);
+        expect(creation.getState().runs["wb-a"]).toBeDefined();
+        rejectWrite(new Error("测试存储不可写"));
+        await until(() => !creation.getState().runs["wb-a"]);
+        expect(requests).toHaveLength(1);
+        expect(applied.some(op => op.type === "run_generation" || op.type === "add_node")).toBe(false);
+        expect(creation.getState().conversationFor("wb-a")!.status).toBe("ready");
+        expect(creation.getState().conversationFor("wb-a")!.lastError).toBeUndefined();
+        expect(creation.getState().storageError).toContain("存储失败");
+        expect(() => startCreationRun(seed())).toThrow("仅重试本地保存");
+    } finally {
+        write.mockRestore(); log.mockRestore();
+        await flushCreationAgentStore();
+    }
+});
+
+test("首轮完整正文遇存储挂起仍保留，停止可立即释放运行锁且迟到写入不续跑", async () => {
+    await flushCreationAgentStore();
+    const original = localForageStorage.setItem;
+    let release!: () => void, started = false, disk = "";
+    const write = spyOn(localForageStorage, "setItem").mockImplementation((key, value) => {
+        if (key !== "infinite-canvas:creation_agent_store") return original(key, value);
+        if (!started) { started = true; return new Promise<void>(resolve => { release = () => { disk = value; resolve(); }; }); }
+        disk = value; return Promise.resolve();
+    });
+    try {
+        startCreationRun(seed()); requests[0].resolve(answer("首轮真实生成的完整小说正文"));
+        await until(() => started);
+        expect(creation.getState().conversationFor("wb-a")!.messages.some(m => m.text === "首轮真实生成的完整小说正文")).toBe(true);
+        stopCreationRun("wb-a");
+        await until(() => !creation.getState().runs["wb-a"]);
+        expect(creation.getState().storageError).toContain("等待保存");
+        expect(requests).toHaveLength(1);
+        release(); await flushCreationAgentStore();
+        expect(JSON.parse(disk).state.conversations[0].messages.some((m: { text: string }) => m.text === "首轮真实生成的完整小说正文")).toBe(true);
+        expect(creation.getState().storageError).toBeNull();
+        expect(creation.getState().runs["wb-a"]).toBeUndefined();
+        expect(requests).toHaveLength(1);
+    } finally { release?.(); write.mockRestore(); await flushCreationAgentStore(); }
 });
 
 test("重做操作停止本项目Agent且不触碰另一个会话，也不重复调用模型", async () => {
@@ -371,6 +476,35 @@ test("文本阶段完成后不需手动确认即自动进入剧本",async()=>{
     expect(snapshot.nodes[0].metadata!.creationPipeline!.completed).toEqual(["novel"]);
     expect(requests[2].body.request.messages.at(-1).content).toContain("生成剧本");
     stopCreationRun("wb-a");await until(()=>!creation.getState().runs["wb-a"]);
+});
+
+test("切换阶段重置轮数后仍先保存上一阶段，再发起下一轮模型请求", async () => {
+    await flushCreationAgentStore();
+    const original = localForageStorage.setItem;
+    let delayed = false;
+    let release!: () => void;
+    const write = spyOn(localForageStorage, "setItem").mockImplementation((key, value) => {
+        if (key !== "infinite-canvas:creation_agent_store") return original(key, value);
+        const saved = JSON.parse(value);
+        if (!delayed && saved.state.conversations.some((c: { progress?: string }) => c.progress?.startsWith("自动推进："))) {
+            delayed = true;
+            return new Promise<void>((resolve) => { release = resolve; });
+        }
+        return original(key, value);
+    });
+    try {
+        startCreationRun(seed());
+        requests[0].resolve(tools([{ type: "add_node", id: "novel", nodeType: "text", metadata: { content: "已完成小说" } }]));
+        await until(() => requests.length === 2);
+        requests[1].resolve(answer("小说已完成，请继续下一步"));
+        await until(() => delayed);
+        expect(snapshot.nodes[0].metadata!.creationPipeline!.completed).toEqual(["novel"]);
+        expect(requests).toHaveLength(2);
+        release();
+        await until(() => requests.length === 3);
+        stopCreationRun("wb-a");
+        await until(() => !creation.getState().runs["wb-a"]);
+    } finally { release?.(); write.mockRestore(); }
 });
 
 test("共享配置结构和独立启动入口不回退", () => {

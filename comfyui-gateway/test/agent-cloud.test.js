@@ -15,12 +15,30 @@ const API_KEY = "not-a-real-secret-123456";
 const ORIGIN = "http://127.0.0.1:3000";
 const CONFIG = { host: "127.0.0.1", port: 8190, publicBaseUrl: "http://127.0.0.1:8190", corsOrigins: [ORIGIN, "http://localhost:3000"] };
 
+// WHATWG Fetch 的 bad-port 集合；只影响测试监听，不改应用网络安全策略。
+const FETCH_BLOCKED_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
+  87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
+  139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532,
+  540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723,
+  2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669,
+  6679, 6697, 10080,
+]);
+
 async function serve(t, handler) {
-  const server = http.createServer(handler);
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
-  return { server, url: `http://127.0.0.1:${server.address().port}` };
+  // 本机临时端口可能分配到 666x 等禁用值，重新分配而不是放宽 Fetch 的限制。
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const server = http.createServer(handler);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const port = server.address().port;
+    if (!FETCH_BLOCKED_PORTS.has(port)) {
+      t.after(() => new Promise((resolve) => { server.close(resolve); server.closeAllConnections(); }));
+      return { server, url: `http://127.0.0.1:${port}` };
+    }
+    await new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+  throw new Error("未能分配可用于 Fetch 的本地测试端口");
 }
 
 async function fixture(t, handler, transportOptions = {}, config = CONFIG) {

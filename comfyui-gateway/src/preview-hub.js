@@ -48,6 +48,7 @@ export function createPreviewHub({ comfyUrl, logger, ttlMs = DEFAULT_TTL_MS } = 
       fallbackTotal: null,
       step: 0,
       state: "queued",
+      nodeId: null,
       updatedAt: Date.now(),
     };
     progressByPrompt.set(promptId, record);
@@ -80,7 +81,7 @@ export function createPreviewHub({ comfyUrl, logger, ttlMs = DEFAULT_TTL_MS } = 
 
   function handleProgressState(socket, data) {
     const promptId = data?.prompt_id;
-    if (!promptId) return;
+    if (!promptId || (socket.promptId && socket.promptId !== promptId)) return;
     const record = ensureProgress(socket, promptId);
     for (const node of Object.values(data.nodes || {})) {
       const nodeId = String(node?.node_id ?? node?.display_node_id ?? "");
@@ -101,7 +102,19 @@ export function createPreviewHub({ comfyUrl, logger, ttlMs = DEFAULT_TTL_MS } = 
     emitEvent(record.requestId, promptId);
   }
 
+  function handleExecuting(socket, data, started = false) {
+    const promptId = data?.prompt_id;
+    if (!promptId || (socket.promptId && socket.promptId !== promptId)) return;
+    const record = ensureProgress(socket, promptId);
+    record.state = !started && data.node == null ? "waiting" : "running";
+    record.nodeId = started || data.node == null ? null : String(data.node);
+    record.updatedAt = Date.now();
+    // executing 的 node=null 只表示执行节点结束，历史结果才是输出是否可读的依据。
+    emitEvent(record.requestId, promptId);
+  }
+
   function finishPrompt(socket, promptId, state) {
+    if (promptId && socket.promptId && promptId !== socket.promptId) return;
     const id = promptId || socket.promptId;
     const record = id ? progressByPrompt.get(id) : null;
     if (!record) return;
@@ -196,6 +209,10 @@ export function createPreviewHub({ comfyUrl, logger, ttlMs = DEFAULT_TTL_MS } = 
       handlePreview(socket, message.data || {});
     } else if (message?.type === PROGRESS_EVENT) {
       handleProgressState(socket, message.data || {});
+    } else if (message?.type === "execution_start") {
+      handleExecuting(socket, message.data || {}, true);
+    } else if (message?.type === "executing") {
+      handleExecuting(socket, message.data || {});
     } else if (message?.type === "execution_success") {
       finishPrompt(socket, message.data?.prompt_id, "done");
     } else if (message?.type === "execution_error") {
@@ -264,7 +281,15 @@ export function createPreviewHub({ comfyUrl, logger, ttlMs = DEFAULT_TTL_MS } = 
     socket.requestId = requestId;
     socket.plan = plan;
     socket.previewEnabled = previewEnabled !== false;
-    createProgress(socket, promptId);
+    // 提交 HTTP 响应前可能已收到 executing，绑定时保留真实节点与步进记录。
+    const record = ensureProgress(socket, promptId);
+    record.requestId = requestId;
+    record.previewEnabled = previewEnabled !== false;
+    record.total = plan?.total || record.total;
+    record.planNodes = plan?.steps || record.planNodes;
+    record.absoluteNodes = plan?.absolute || record.absoluteNodes;
+    if (requestId) promptByRequest.set(requestId, promptId);
+    computeStep(record);
   }
 
   function get(promptId) {

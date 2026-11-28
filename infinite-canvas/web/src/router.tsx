@@ -1,16 +1,21 @@
 import { createBrowserRouter, Navigate, Outlet, useLocation } from "react-router-dom";
 
 import { AnalyticsTracker } from "@/components/layout/analytics-tracker";
-import { LOCAL_ONLY } from "@/constant/app-mode";
 import UserLayout from "@/layouts/user-layout";
 import CanvasProjectPage from "@/pages/canvas/project";
 import ConfigPage from "@/pages/config";
+import DramaListPage from "@/pages/drama";
+import DramaProjectPage from "@/pages/drama/project";
 import HomePage from "@/pages/home";
 import ImagePage from "@/pages/image";
 import NotFound from "@/pages/not-found";
 import PromptsPage from "@/pages/prompts";
 import TrumanMapPage from "@/pages/truman";
 import VideoPage from "@/pages/video";
+import DigitalHumanPage from "@/pages/digital-human";
+import LipSyncPage from "@/pages/lip-sync";
+import VoiceDesignPage from "@/pages/voice-design";
+import SongCreationPage from "@/pages/song-creation";
 
 /**
  * 画布库与资产页现在是首页左栏的两个面板（我的画布 / 我的资产）。
@@ -34,13 +39,20 @@ export const router = createBrowserRouter([
         ),
         children: [
             { path: "/", element: <HomePage /> },
-            { path: "/image", element: LOCAL_ONLY ? <NotFound /> : <ImagePage /> },
-            { path: "/video", element: LOCAL_ONLY ? <NotFound /> : <VideoPage /> },
+            { path: "/image", element: <ImagePage /> },
+            { path: "/image-workshop/anime-to-real", element: <ImagePage key="anime-to-real" workshop="anime-to-real" /> },
+            { path: "/video", element: <VideoPage /> },
+            { path: "/voice-workshop/song-creation", element: <SongCreationPage /> },
+            { path: "/voice-workshop/voice-design", element: <VoiceDesignPage /> },
+            { path: "/voice-workshop/digital-human", element: <DigitalHumanPage /> },
+            { path: "/voice-workshop/lip-sync", element: <LipSyncPage /> },
             { path: "/assets", element: <HomeSectionRedirect section="assets" /> },
-            { path: "/prompts", element: LOCAL_ONLY ? <NotFound /> : <PromptsPage /> },
+            { path: "/prompts", element: <PromptsPage /> },
             { path: "/canvas", element: <HomeSectionRedirect section="canvas" /> },
             { path: "/canvas/:id", element: <CanvasProjectPage /> },
             { path: "/truman", element: <TrumanMapPage /> },
+            { path: "/drama", element: <DramaListPage /> },
+            { path: "/drama/:id", element: <DramaProjectPage /> },
             { path: "/config", element: <ConfigPage /> },
         ],
     },

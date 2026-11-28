@@ -64,7 +64,7 @@ function persistPanelPosition(position: AgentPanelPosition) {
     }
 }
 
-export function AgentPet() {
+export function AgentPet({ showLauncher = true }: { showLauncher?: boolean }) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const skin = useEffectiveCardSkin() as string;
@@ -277,7 +277,7 @@ export function AgentPet() {
             style={{ left: position.x, top: position.y }}
             data-canvas-shortcuts-ignore
         >
-            {agentFocus ? (
+            {showLauncher && agentFocus ? (
                 <div
                     className="pointer-events-none absolute left-1/2 z-20 w-max max-w-[260px] rounded-2xl border px-3 py-1.5 text-xs font-medium shadow-xl backdrop-blur"
                     style={{ top: bubbleAbove ? -8 : PET_SIZE + 8, transform: `translate(-50%, ${bubbleAbove ? "-100%" : "0"})`, background: theme.toolbar.panel, borderColor: theme.node.stroke, color: theme.node.text }}
@@ -304,7 +304,7 @@ export function AgentPet() {
             >
                 <AgentCloudChat />
             </div>
-            <motion.button
+            {showLauncher ? <motion.button
                 type="button"
                 className="group relative flex size-28 items-end justify-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-black/15 dark:focus-visible:ring-white/20"
                 style={{ touchAction: "none", cursor: dragging ? "grabbing" : "grab" }}
@@ -342,7 +342,7 @@ export function AgentPet() {
                         <LoaderCircle className="size-3.5 animate-spin" />
                     </span>
                 ) : null}
-            </motion.button>
+            </motion.button> : null}
         </div>
     );
 }

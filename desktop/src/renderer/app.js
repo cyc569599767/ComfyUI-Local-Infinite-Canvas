@@ -18,7 +18,10 @@ function render(next) {
   const previousPage = state?.activePage;
   state = next;
   const pending = busy || ['connecting', 'stopping'].includes(state.phase);
-  $('connection-message').textContent = state.message;
+  const failure = state.rendererFailure;
+  $('connection-message').textContent = failure
+    ? `页面进程异常（${failure.reason}，退出码 ${failure.exitCodeHex || failure.exitCode}）。后台服务未因此停止；点击原页签恢复页面并查询原任务，不要反复重提生成。`
+    : state.message;
   $('connect').disabled = pending;
   $('refresh').disabled = pending;
   const labels = { ready: '服务已连接', degraded: '部分服务待连接', error: '连接遇到问题', connecting: '正在连接…', stopping: '正在退出…', idle: '等待连接' };
@@ -52,6 +55,10 @@ function render(next) {
   if (state.activePage === 'dashboard' && previousPage !== 'dashboard') logView.refresh();
 }
 
+// 服务管理器通过主进程推送增量状态；不能只依赖 IPC 调用的返回值，
+// 否则启动过程中的日志和服务状态不会实时到达面板。
+window.desktop.onState((next) => render(next));
+
 function setServiceButtons(key, { start, stop }) {
   $(`${key}-start`).disabled = !start;
   $(`${key}-stop`).disabled = !stop;
@@ -76,8 +83,21 @@ async function perform(action) {
   }
 }
 
-window.desktop.onState(render);
-$('connect').addEventListener('click', () => perform(() => window.desktop.connect()));
+function applyTheme(nextTheme) {
+  const value = nextTheme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = value;
+  document.documentElement.style.colorScheme = value;
+  $('theme-toggle').textContent = value === 'dark' ? '浅色' : '深色';
+  $('theme-toggle').title = value === 'dark' ? '切换为浅色主题' : '切换为深色主题';
+  $('theme-toggle').setAttribute('aria-label', $('theme-toggle').title);
+}
+
+window.desktop.onThemeChange(applyTheme);
+$('theme-toggle').addEventListener('click', () => perform(async () => {
+  const current = await window.desktop.getTheme();
+  await window.desktop.setTheme(current === 'dark' ? 'light' : 'dark');
+}));
+
 $('refresh').addEventListener('click', () => perform(() => window.desktop.refresh()));
 $('reload').addEventListener('click', () => perform(() => window.desktop.reloadPage()));
 $('devtools').addEventListener('click', () => perform(() => window.desktop.openDevTools()));
@@ -133,7 +153,7 @@ $('open-data').addEventListener('click', () => perform(() => window.desktop.open
 $('restart-app').addEventListener('click', () => perform(() => window.desktop.restart()));
 (async () => {
   try {
-    const [info, initial, settings] = await Promise.all([window.desktop.getRuntimeInfo(), window.desktop.getState(), window.desktop.getConfig()]);
+    const [info, initial, settings, initialTheme] = await Promise.all([window.desktop.getRuntimeInfo(), window.desktop.getState(), window.desktop.getConfig(), window.desktop.getTheme()]);
     $('devtools').hidden = !info.development;
     $('settings-panel').hidden = !settings;
     if (settings) {
@@ -149,6 +169,7 @@ $('restart-app').addEventListener('click', () => perform(() => window.desktop.re
     $('node-version').textContent = info.node;
     $('chrome-version').textContent = info.chrome;
     $('app-version').textContent = `桌面端 ${info.version} · ${info.platform}`;
+    applyTheme(initialTheme);
     render(initial);
     document.documentElement.dataset.ready = 'true';
   } catch (error) { $('status').textContent = `桌面桥接失败：${error.message}`; }

@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { cloudChat, createPromptOptimizer } from "../src/prompt-optimizer.js";
+import { cloudChat, createPromptOptimizer, PromptOptimizeError } from "../src/prompt-optimizer.js";
 import h3ObjectInfo from "./fixtures/h3-prompt-object-info.json" with { type: "json" };
 
 process.env.ALLOW_PRIVATE_CLOUD = "1";
@@ -636,6 +636,233 @@ test("templates stay untouched when no alias function is provided", async () => 
     assert.equal(submitted["2"].inputs.model, "Qwen3.5-9B-Q4_K_M.gguf");
     assert.equal(submitted["2"].inputs.mmproj, "mmproj-BF16.gguf");
 });
+
+test("本地 LLM 全局设置接管提示词优化和反推，下一次请求实时换模型", async () => {
+    let settings = { model: "custom-a.gguf", mmproj: "custom-vision.gguf", chatHandler: "Qwen3.5" };
+    const submitted = [];
+    const optimizer = createPromptOptimizer({
+        config: { rootDir },
+        localLlmSettings: () => settings,
+        modelAliasFor: (_type, input) => input === "model" || input === "主模型" ? "stale-alias.gguf" : "",
+        userModelAliasFor: (_type, input) => input === "model" ? "stale-alias.gguf" : "",
+        comfy: {
+            objectInfo: async () => {
+                const info = structuredClone(h3ObjectInfo);
+                info.llama_cpp_model_loader.input.required.model[0].push(settings.model);
+                info.llama_cpp_model_loader.input.required.mmproj[0].push(settings.mmproj);
+                return info;
+            },
+            submit: async (workflow) => { submitted.push(workflow); return { promptId: "configured" }; },
+            history: async () => ({ status: { completed: true }, outputs: { "4": { text: [REF_OUTPUT] }, "2": { text: ["书店夜景"] } } }),
+        },
+    });
+    await optimizer.optimize({ prompt: "书店", engine: "local" });
+    assert.equal(submitted.at(-1)["1"].inputs.model, "custom-a.gguf");
+    assert.equal(submitted.at(-1)["1"].inputs.mmproj, "None");
+    settings = { ...settings, model: "custom-b.gguf" };
+    await optimizer.optimize({ prompt: "书店", uploadedImages: [{ name: "ref.png" }] });
+    assert.equal(submitted.at(-1)["1"].inputs.model, "custom-b.gguf");
+    assert.equal(submitted.at(-1)["1"].inputs.mmproj, settings.mmproj);
+    await optimizer.captionImage({ uploadedImages: [{ name: "ref.png" }] });
+    assert.equal(submitted.at(-1)["2"].inputs.model, "custom-b.gguf");
+    assert.equal(submitted.at(-1)["2"].inputs.mmproj, settings.mmproj);
+    await optimizer.optimizeImage({ prompt: "书店" });
+    assert.equal(submitted.at(-1)["1"].inputs["主模型"], "custom-b.gguf");
+});
+
+const CLOUD_CHAT_FIXTURE = {
+    system: "系统提示词私密标记",
+    userText: "用户提示词私密标记",
+    cloud: { baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-only-key", model: "exact-model-id", apiFormat: "openai" },
+    maxTokens: 8192,
+};
+const CHAT_ENVELOPE = { choices: [{ message: { content: "正常正文" }, finish_reason: "stop" }] };
+
+for (const { name, contentType, body, responseKind, hint } of [
+    { name: "SSE", contentType: "Text/Event-Stream; charset=utf-8", body: "data: {\"private\":\"fixture-only-key\"}\n\n", responseKind: "text/event-stream", hint: /流式|SSE/ },
+    { name: "标记为 SSE 的 JSON", contentType: "text/event-stream", body: JSON.stringify(CHAT_ENVELOPE), responseKind: "text/event-stream", hint: /流式|SSE/ },
+    { name: "HTML", contentType: "text/html; charset=utf-8", body: "<!doctype html><html>登录页私密标记 fixture-only-key https://private.invalid</html>", responseKind: "text/html", hint: /HTML|网页/ },
+    { name: "标记为 HTML 的 JSON", contentType: "text/html", body: JSON.stringify(CHAT_ENVELOPE), responseKind: "text/html", hint: /HTML|网页/ },
+    { name: "误标 JSON 的 HTML", contentType: "application/json", body: " \n<!DOCTYPE html><html>登录页私密标记</html>", responseKind: "text/html", hint: /HTML|网页/ },
+    { name: "损坏 JSON", contentType: "application/json", body: '{"private":"fixture-only-key https://private.invalid",', responseKind: "malformed_json", hint: /JSON/ },
+    { name: "空响应", contentType: "application/json", body: "", responseKind: "malformed_json", hint: /JSON/ },
+    { name: "非 JSON 文本", contentType: "text/plain", body: "invalid temperature: only 1 is allowed fixture-only-key", responseKind: "malformed_json", hint: /JSON/ },
+]) {
+    test(`cloudChat 拒绝 HTTP200 ${name}，不泄露正文且不重试`, async (t) => {
+        const bodies = [];
+        t.mock.method(globalThis, "fetch", async (url, init) => {
+            assert.equal(String(url), "https://fixture.invalid/v1/chat/completions");
+            bodies.push(JSON.parse(init.body));
+            return new Response(body, { status: 200, headers: { "content-type": contentType, "x-request-id": "req_safe_001" } });
+        });
+        await assert.rejects(() => cloudChat(CLOUD_CHAT_FIXTURE), (error) => {
+            assert.ok(error instanceof PromptOptimizeError);
+            assert.equal(error.status, 502);
+            assert.equal(error.code, "cloud_api_invalid_response");
+            assert.deepEqual(error.details, { upstreamStatus: 200, responseKind, requestId: "req_safe_001" });
+            assert.match(error.message, hint);
+            assert.match(error.message, /请.*(?:检查|确认|联系)/);
+            assert.doesNotMatch(`${error.message} ${JSON.stringify(error)}`, /fixture-only-key|https?:\/\/|私密标记|invalid temperature/);
+            return true;
+        });
+        assert.equal(bodies.length, 1);
+        assert.equal(bodies[0].model, CLOUD_CHAT_FIXTURE.cloud.model);
+        assert.equal(bodies[0].max_tokens, 8192);
+        assert.equal(bodies[0].stream, false);
+        assert.equal(bodies[0].temperature, 0.6);
+        assert.deepEqual(bodies[0].messages, [{ role: "system", content: CLOUD_CHAT_FIXTURE.system }, { role: "user", content: CLOUD_CHAT_FIXTURE.userText }]);
+    });
+}
+
+test("cloudChat 收到 SSE 响应头即拒绝，不等待或读取流正文", async (t) => {
+    let cancelled = false;
+    const response = new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
+        headers: { "content-type": "text/event-stream" },
+    });
+    t.mock.method(response, "text", () => { assert.fail("不应把 SSE 流读为 JSON 文档"); });
+    t.mock.method(globalThis, "fetch", async () => response);
+    await assert.rejects(() => cloudChat(CLOUD_CHAT_FIXTURE), { code: "cloud_api_invalid_response" });
+    assert.equal(cancelled, true);
+});
+
+for (const [name, data] of [
+    ["null", null], ["数组", []], ["字符串", "正文私密标记"], ["数字", 42], ["空对象", {}],
+    ["Responses 协议", { output: [{ content: [{ text: "正文私密标记" }] }] }],
+    ["error 对象", { error: { message: "fixture-only-key https://private.invalid 正文私密标记" } }],
+    ["error 与 choices 混合", { ...CHAT_ENVELOPE, error: { message: "invalid temperature: only 1 is allowed" } }],
+    ["choices 不是数组", { choices: { 0: CHAT_ENVELOPE.choices[0] } }],
+    ["空 choices", { choices: [] }], ["空 choice", { choices: [null] }],
+    ["流式 delta", { choices: [{ delta: { content: "正文私密标记" }, finish_reason: "stop" }] }],
+    ["缺少 message", { choices: [{}] }], ["message 为 null", { choices: [{ message: null }] }],
+    ["message 为数组", { choices: [{ message: [] }] }], ["message 为字符串", { choices: [{ message: "正文私密标记" }] }],
+    ["缺少 content", { choices: [{ message: {} }] }],
+    ["content 为对象", { choices: [{ message: { content: { text: "正文私密标记" } } }] }],
+    ["content 为数字", { choices: [{ message: { content: 42 } }] }],
+    ["content 分段无效", { choices: [{ message: { content: [{ text: { private: "正文私密标记" } }] } }] }],
+    ["finish_reason 为对象", { choices: [{ message: { content: null }, finish_reason: { private: "正文私密标记" } }] }],
+]) {
+    test(`cloudChat 拒绝非法 chat envelope：${name}`, async (t) => {
+        let calls = 0;
+        t.mock.method(globalThis, "fetch", async () => {
+            calls += 1;
+            return new Response(JSON.stringify(data), { headers: { "content-type": "application/json" } });
+        });
+        await assert.rejects(() => cloudChat(CLOUD_CHAT_FIXTURE), (error) => {
+            assert.ok(error instanceof PromptOptimizeError);
+            assert.equal(error.status, 502);
+            assert.equal(error.code, "cloud_api_invalid_response");
+            assert.deepEqual(error.details, { upstreamStatus: 200, responseKind: "invalid_envelope" });
+            assert.match(error.message, /请.*(?:协议|接口)/);
+            assert.doesNotMatch(`${error.message} ${JSON.stringify(error)}`, /fixture-only-key|https?:\/\/|私密标记|invalid temperature/);
+            return true;
+        });
+        assert.equal(calls, 1);
+    });
+}
+
+for (const [name, headers, requestId, expected] of [
+    ["安全备用响应头", { "x-request-id": "https://private.invalid", "request-id": "req_safe_header" }, undefined, "req_safe_header"],
+    ["安全 JSON 请求号", {}, "req_safe_body", "req_safe_body"],
+    ["密钥响应头", { "x-request-id": "fixture-only-key" }, undefined, undefined],
+    ["带密钥的请求号", {}, "req_fixture-only-key", undefined],
+    ["其他密钥", {}, "sk-other-secret", undefined],
+    ["URL", {}, "https://private.invalid", undefined],
+    ["超长请求号", {}, "x".repeat(129), undefined],
+    ["含换行请求号", {}, "req_safe\nprivate", undefined],
+    ["末尾换行请求号", {}, "req_safe\n", undefined],
+    ["对象请求号", {}, { secret: "私密标记" }, undefined],
+]) {
+    test(`cloudChat 非法响应只保留验证过的请求号：${name}`, async (t) => {
+        t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({
+            request_id: requestId, error: { message: "正文私密标记 req_not_from_message" },
+        }), { headers: { "content-type": "application/json", ...headers } }));
+        await assert.rejects(() => cloudChat(CLOUD_CHAT_FIXTURE), (error) => {
+            assert.equal(error.code, "cloud_api_invalid_response");
+            assert.deepEqual(error.details, { upstreamStatus: 200, responseKind: "invalid_envelope", ...(expected ? { requestId: expected } : {}) });
+            assert.doesNotMatch(`${error.message} ${JSON.stringify(error)}`, /fixture-only-key|sk-other-secret|https?:\/\/|私密标记|req_not_from_message/);
+            return true;
+        });
+    });
+}
+
+for (const [name, content, finishReason, expected] of [
+    ["空正文", "", "length", ""],
+    ["null 正文", null, "length", ""],
+    ["过滤结束", null, "content_filter", ""],
+    ["拒绝分段", [{ type: "refusal", refusal: "拒绝私密标记" }], "content_filter", ""],
+    ["空分段", [], "stop", ""],
+    ["文本分段", ["第一段", { type: "text", text: "第二段" }], "stop", "第一段第二段"],
+]) {
+    test(`cloudChat 允许有效 ${name}，保留 finishReason 且不返回推理原文`, async (t) => {
+        t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ choices: [{
+            message: { role: "assistant", content, reasoning_content: "推理私密标记", refusal: "拒绝私密标记" }, finish_reason: finishReason,
+        }] }), { headers: { "content-type": "application/json" } }));
+        const result = await cloudChat(CLOUD_CHAT_FIXTURE);
+        assert.equal(result.content, expected);
+        assert.equal(result.finishReason, finishReason);
+        assert.equal(result.model, CLOUD_CHAT_FIXTURE.cloud.model);
+        assert.doesNotMatch(JSON.stringify(result), /私密标记/);
+    });
+}
+
+test("cloudChat 在 temperature=1 兼容重试后仍校验响应", async (t) => {
+    const temperatures = [];
+    t.mock.method(globalThis, "fetch", async (_url, init) => {
+        temperatures.push(JSON.parse(init.body).temperature);
+        return temperatures.length === 1
+            ? new Response(JSON.stringify({ error: { message: "invalid temperature: only 1 is allowed" } }), { status: 400 })
+            : new Response("<html>登录页私密标记</html>", { headers: { "content-type": "text/html" } });
+    });
+    await assert.rejects(() => cloudChat(CLOUD_CHAT_FIXTURE), (error) => {
+        assert.equal(error.code, "cloud_api_invalid_response");
+        assert.deepEqual(error.details, { upstreamStatus: 200, responseKind: "text/html" });
+        return true;
+    });
+    assert.deepEqual(temperatures, [0.6, 1]);
+});
+
+test("cloudChat 不误拒绝未声明 JSON 类型的有效 chat envelope", async (t) => {
+    t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify(CHAT_ENVELOPE)));
+    const result = await cloudChat(CLOUD_CHAT_FIXTURE);
+    assert.equal(result.content, "正常正文");
+    assert.equal(result.finishReason, "stop");
+});
+
+for (const [apiFormat, endpoint, data] of [
+    ["responses", "/v1/responses", { output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "归一化正文" }] }], incomplete_details: { reason: "max_output_tokens" } }],
+    ["anthropic", "/v1/messages", { type: "message", content: [{ type: "thinking", thinking: "推理私密标记" }, { type: "text", text: "归一化正文" }], stop_reason: "max_tokens" }],
+    ["gemini", "/v1/models/exact-model-id:generateContent", { candidates: [{ content: { parts: [{ thought: true, text: "推理私密标记" }, { text: "归一化正文" }] }, finishReason: "MAX_TOKENS" }] }],
+]) {
+    test(`cloudChat 保留 ${apiFormat} 协议归一化`, async (t) => {
+        let captured;
+        let requestPath;
+        const server = http.createServer((req, res) => {
+            let body = "";
+            req.on("data", (chunk) => { body += String(chunk); });
+            req.on("end", () => {
+                captured = JSON.parse(body);
+                requestPath = req.url;
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify(data));
+            });
+        });
+        await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        t.after(() => new Promise((resolve) => server.close(resolve)));
+        const result = await cloudChat({ ...CLOUD_CHAT_FIXTURE, cloud: {
+            ...CLOUD_CHAT_FIXTURE.cloud, baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiFormat,
+        } });
+        assert.equal(requestPath, endpoint);
+        assert.equal(result.content, "归一化正文");
+        assert.equal(result.finishReason, "length");
+        assert.doesNotMatch(JSON.stringify(result), /私密标记/);
+        if (apiFormat === "gemini") assert.equal(captured.generationConfig.maxOutputTokens, 8192);
+        else {
+            assert.equal(captured.model, "exact-model-id");
+            assert.equal(captured.stream, false);
+            assert.equal(captured[apiFormat === "responses" ? "max_output_tokens" : "max_tokens"], 8192);
+        }
+    });
+}
 
 test("remote temperature unsupported is not retried with another unsupported value", async (t) => {
     let calls = 0;

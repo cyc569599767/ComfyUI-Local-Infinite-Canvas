@@ -7,13 +7,12 @@ export default function ConfigPage() {
     const { t } = useTranslation();
 
     return (
-        <main className="h-full overflow-y-auto bg-background">
-            <div className="mx-auto max-w-6xl px-6 py-6">
-                <div className="mb-5">
-                    <h1 className="text-xl font-semibold text-stone-950 dark:text-stone-100">{LOCAL_ONLY ? "本地配置" : t("config.title")}</h1>
-                    <p className="mt-1 text-sm text-stone-500">{LOCAL_ONLY ? "本地网关、模型选择与本地存储" : t("config.description")}</p>
+        <main className="app-fixed-layout bg-background">
+            <div className="app-page-content app-fixed-layout gap-3">
+                <div className="app-page-header app-fixed-header" data-fixed-title>
+                    <h1 className="app-page-title">{LOCAL_ONLY ? "本地配置" : t("config.title")}</h1>
                 </div>
-                <AppConfigPanel />
+                <div className="app-scroll-body thin-scrollbar" data-scroll-body><AppConfigPanel /></div>
             </div>
         </main>
     );

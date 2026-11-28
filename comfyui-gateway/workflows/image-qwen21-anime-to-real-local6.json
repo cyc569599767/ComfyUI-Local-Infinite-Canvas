@@ -1,0 +1,109 @@
+{
+  "13": {
+    "inputs": { "aspect_ratio": "3:4 (Portrait Standard)", "megapixels": 1, "multiple": 32 },
+    "class_type": "ResolutionSelector",
+    "_meta": { "title": "Resolution Selector" }
+  },
+  "470": {
+    "inputs": { "image": "389ce54cee856b639f7b8fe4311cacb306a866dc2aff994c4a93839096ee32db.png" },
+    "class_type": "LoadImage",
+    "_meta": { "title": "加载图像1" }
+  },
+  "480": {
+    "inputs": { "unet_name": "qwen_image_2.1_bf16.safetensors", "weight_dtype": "default" },
+    "class_type": "UNETLoader",
+    "_meta": { "title": "Load Diffusion Model" }
+  },
+  "481": {
+    "inputs": { "clip_name": "qwen3vl_8b_int8_convrot.safetensors", "type": "qwen_image", "device": "default" },
+    "class_type": "CLIPLoader",
+    "_meta": { "title": "Load CLIP" }
+  },
+  "482": {
+    "inputs": { "vae_name": "qwen_image_2.1_vae_bf16.safetensors" },
+    "class_type": "VAELoader",
+    "_meta": { "title": "Load VAE" }
+  },
+  "483": {
+    "inputs": { "width": ["13", 0], "height": ["13", 1], "batch_size": 1 },
+    "class_type": "EmptyLatentImage",
+    "_meta": { "title": "Empty Latent Image" }
+  },
+  "484": {
+    "inputs": { "samples": ["485", 0], "vae": ["482", 0] },
+    "class_type": "VAEDecode",
+    "_meta": { "title": "VAE Decode" }
+  },
+  "485": {
+    "inputs": {
+      "model": ["487", 0],
+      "add_noise": true,
+      "noise_seed": 124453274490372,
+      "cfg": 1,
+      "positive": ["488", 0],
+      "negative": ["488", 1],
+      "sampler": ["496", 0],
+      "sigmas": ["497", 0],
+      "latent_image": ["486", 0]
+    },
+    "class_type": "SamplerCustom",
+    "_meta": { "title": "本地已有权重·6步采样" }
+  },
+  "486": {
+    "inputs": { "switch": false, "on_false": ["494", 0], "on_true": ["483", 0] },
+    "class_type": "ComfySwitchNode",
+    "_meta": { "title": "If/Else Switch" }
+  },
+  "487": {
+    "inputs": { "device": "auto", "dtype": "default", "model": ["495", 0] },
+    "class_type": "QwenImage21Cache",
+    "_meta": { "title": "Qwen Image 2.1 Cache" }
+  },
+  "488": {
+    "inputs": {
+      "prompt": "动漫转真人，真实光影，真实纹理，胶片摄影风格",
+      "negative_prompt": "",
+      "resolution": 1024,
+      "clip": ["481", 0],
+      "images.image_1": ["470", 0],
+      "vae": ["482", 0]
+    },
+    "class_type": "TextEncodeQwenImage21",
+    "_meta": { "title": "Text Encode Qwen Image 2.1" }
+  },
+  "490": {
+    "inputs": { "filename_prefix": "anime-to-real-local6/result", "images": ["484", 0] },
+    "class_type": "SaveImage",
+    "_meta": { "title": "Save Image" }
+  },
+  "491": {
+    "inputs": { "lora_name": "Anime2Real _Alpha.safetensors", "strength_model": 1, "model": ["480", 0] },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": { "title": "真人化 LoRA" }
+  },
+  "493": {
+    "inputs": { "image": ["470", 0] },
+    "class_type": "GetImageSize",
+    "_meta": { "title": "Get Image Size" }
+  },
+  "494": {
+    "inputs": { "width": ["493", 0], "height": ["493", 1], "batch_size": 1 },
+    "class_type": "EmptyLatentImage",
+    "_meta": { "title": "Empty Latent Image" }
+  },
+  "495": {
+    "inputs": { "lora_name": "p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors", "strength_model": 1, "model": ["491", 0] },
+    "class_type": "LoraLoaderModelOnly",
+    "_meta": { "title": "固定6步加速 LoRA" }
+  },
+  "496": {
+    "inputs": { "sampler_name": "euler" },
+    "class_type": "KSamplerSelect",
+    "_meta": { "title": "Euler 采样器" }
+  },
+  "497": {
+    "inputs": { "sigmas": "1.0,0.961054,0.918949,0.769302,0.545554,0.222292,0" },
+    "class_type": "ManualSigmas",
+    "_meta": { "title": "固定6步手动 sigma" }
+  }
+}

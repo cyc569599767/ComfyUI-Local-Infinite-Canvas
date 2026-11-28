@@ -1,15 +1,15 @@
 import { ArrowUpRight, Clapperboard, LoaderCircle, Sparkles } from "lucide-react";
 import { App, Button, Input, Select } from "antd";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
-import { ModelPicker } from "@/components/model-picker";
 import { ShotReel } from "@/components/truman/shot-reel";
 import { TrumanSceneCard, TrumanSceneEditor } from "@/components/truman/truman-scene-editor";
-import { useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { useTrumanStore } from "@/stores/use-truman-store";
 import { buildSceneFromPrompt } from "@/lib/truman/scene-builder";
+import { forgetLastTrumanScene, readLastTrumanScene, rememberLastTrumanScene } from "@/lib/truman/last-scene";
 
 const ASPECTS = ["16:9", "9:16", "2.39:1", "1.85:1", "4:3"];
 const DURATIONS = ["auto", "5", "10", "15"];
@@ -41,13 +41,25 @@ export default function TrumanMapPage() {
     const deleteScene = useTrumanStore((state) => state.deleteScene);
     const duplicateScene = useTrumanStore((state) => state.duplicateScene);
 
-    const config = useEffectiveConfig();
-    const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
+    const [searchParams] = useSearchParams();
+    const navigate = useNavigate();
+    const openSceneId = searchParams.get("scene") || "";
+    const sceneExists = scenes.some((scene) => scene.id === openSceneId);
+    const openScene = (id: string) => navigate(`/truman?scene=${encodeURIComponent(id)}`);
+
+    useEffect(() => {
+        if (!hydrated || !openSceneId) return;
+        if (!sceneExists) {
+            if (readLastTrumanScene() === openSceneId) forgetLastTrumanScene();
+            navigate("/truman", { replace: true });
+            return;
+        }
+        rememberLastTrumanScene(openSceneId);
+    }, [hydrated, navigate, openSceneId, sceneExists]);
+
     const [prompt, setPrompt] = useState("");
-    const [model, setModel] = useState("");
     const [aspect, setAspect] = useState(ASPECTS[0]!);
     const [duration, setDuration] = useState(DURATIONS[0]!);
-    const [openSceneId, setOpenSceneId] = useState("");
     const [previewIndex, setPreviewIndex] = useState(0);
 
     // 镜头条展示的是「输入框里这句话大概会拍成什么样」：边打字边更新，
@@ -55,7 +67,8 @@ export default function TrumanMapPage() {
     const preview = useMemo(() => buildSceneFromPrompt(prompt || "街").scene, [prompt]);
     const previewCameraIndex = Math.min(previewIndex, preview.cameras.length - 1);
 
-    if (openSceneId) return <TrumanSceneEditor sceneId={openSceneId} onBack={() => setOpenSceneId("")} />;
+    if (openSceneId && !hydrated) return <div className="grid h-full place-items-center"><LoaderCircle className="size-4 animate-spin" /></div>;
+    if (openSceneId && sceneExists) return <TrumanSceneEditor key={openSceneId} sceneId={openSceneId} onBack={() => navigate("/truman")} />;
 
     const generate = () => {
         const text = prompt.trim();
@@ -65,23 +78,20 @@ export default function TrumanMapPage() {
         }
         const id = createScene({ prompt: text, aspect, duration });
         setPrompt("");
-        setOpenSceneId(id);
+        openScene(id);
     };
 
     return (
-        <div className="h-full overflow-y-auto">
-            <div className="mx-auto w-full max-w-[1080px] px-6 pb-16 pt-6">
+        <div className="app-fixed-layout">
+            <div className="app-page-content app-fixed-layout">
+                <section className="app-page-header app-fixed-header mb-3" data-fixed-title>
+                    <h1 className="app-page-title">{t("truman.title")}</h1>
+                    <Button data-execute-action type="primary" icon={<Sparkles className="size-4" />} onClick={generate}>{t("truman.generate")}</Button>
+                </section>
+                <div className="app-scroll-body thin-scrollbar" data-scroll-body>
                 <ShotReel scene={preview} aspect={aspect} accent={accent} activeIndex={previewCameraIndex} onSelect={setPreviewIndex} />
 
-                <section className="text-center">
-                    <h1 className="text-balance bg-gradient-to-b from-stone-900 to-stone-500 bg-clip-text text-3xl font-bold tracking-tight text-transparent sm:text-[38px] dark:from-stone-100 dark:to-stone-400">
-                        {t("truman.title")}
-                        <span className="ml-3 text-lg font-light tracking-wide text-stone-400 sm:text-xl">TrumanMap</span>
-                    </h1>
-                    <p className="mx-auto mt-2.5 max-w-[560px] text-sm leading-7 text-stone-500 dark:text-stone-400">{t("truman.description")}</p>
-                </section>
-
-                <div className="mx-auto mt-6 max-w-[800px] rounded-[22px] border border-stone-200 bg-white/75 p-4 pb-3 shadow-xl backdrop-blur transition focus-within:border-stone-300 dark:border-stone-800 dark:bg-white/[.04] dark:focus-within:border-stone-700">
+                <div className="app-panel mx-auto mt-3 max-w-[800px] transition focus-within:border-ring">
                     <Input.TextArea
                         value={prompt}
                         onChange={(event) => setPrompt(event.target.value)}
@@ -99,7 +109,8 @@ export default function TrumanMapPage() {
                     />
                     <div className="mt-1.5 flex flex-wrap items-center gap-2.5">
                         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-                            <ModelPicker config={config} value={model} onChange={setModel} placeholder={t("truman.modelPlaceholder")} onMissingConfig={() => openConfigDialog(true)} className="!max-w-[230px]" />
+                            {/* 这里不放模型选择：白模场景是本地关键词解析出来的（scene-builder），
+                                不调用任何模型，选了也不会生效。等真接上「描述→模型→布局」那条链路再加回来。 */}
                             <Select value={aspect} onChange={setAspect} options={ASPECTS.map((value) => ({ value, label: value }))} className="!w-[124px]" aria-label={t("truman.aspect")} />
                             <Select
                                 value={duration}
@@ -109,9 +120,6 @@ export default function TrumanMapPage() {
                                 aria-label={t("truman.duration")}
                             />
                         </div>
-                        <Button type="primary" size="large" className="!h-[38px] !rounded-full !px-5" icon={<Sparkles className="size-4" />} onClick={generate}>
-                            {t("truman.generate")}
-                        </Button>
                     </div>
                 </div>
 
@@ -130,7 +138,7 @@ export default function TrumanMapPage() {
                 </div>
 
                 <section className="mt-14" aria-labelledby="truman-scenes">
-                    <h2 id="truman-scenes" className="mb-4 text-lg font-semibold">
+                    <h2 id="truman-scenes" className="app-sticky-heading mb-4 text-lg font-semibold">
                         {t("truman.myScenes")}
                     </h2>
                     {!hydrated ? (
@@ -141,7 +149,7 @@ export default function TrumanMapPage() {
                         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
                             <button
                                 type="button"
-                                onClick={() => setOpenSceneId(createEmptyScene(t("truman.blankScene")))}
+                                onClick={() => openScene(createEmptyScene(t("truman.blankScene")))}
                                 className="group relative flex cursor-pointer flex-col items-center justify-center gap-3 rounded-2xl border border-stone-200 bg-white/55 text-stone-500 transition hover:border-stone-400 hover:text-stone-900 dark:border-stone-800 dark:bg-white/[.03] dark:text-stone-400 dark:hover:border-stone-600 dark:hover:text-stone-100"
                                 style={{ aspectRatio: "16 / 10" }}
                             >
@@ -171,17 +179,18 @@ export default function TrumanMapPage() {
                                 <TrumanSceneCard
                                     key={scene.id}
                                     scene={scene}
-                                    onOpen={() => setOpenSceneId(scene.id)}
+                                    onOpen={() => openScene(scene.id)}
                                     onDelete={() => deleteScene(scene.id)}
                                     onDuplicate={() => {
                                         const id = duplicateScene(scene.id);
-                                        if (id) setOpenSceneId(id);
+                                        if (id) openScene(id);
                                     }}
                                 />
                             ))}
                         </div>
                     )}
                 </section>
+                </div>
             </div>
         </div>
     );

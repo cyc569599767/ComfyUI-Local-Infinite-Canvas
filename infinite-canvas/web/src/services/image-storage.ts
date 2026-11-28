@@ -4,6 +4,7 @@ import { nanoid } from "nanoid";
 import i18n from "@/i18n";
 import { withLocalProxy } from "@/stores/use-config-store";
 import { createImageThumbnail } from "@/lib/image-thumbnail";
+import { isMediaDeleted, markMediaDeleted } from "./media-deletion-state";
 
 export type UploadedImage = {
     url: string;
@@ -16,8 +17,11 @@ export type UploadedImage = {
 
 const store = localforage.createInstance({ name: "infinite-canvas", storeName: "image_files" });
 const previewStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_previews" });
+const digitalHumanLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: "digital_human_generation_logs" });
 const imageLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: "image_generation_logs" });
 const videoLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: "video_generation_logs" });
+const lipSyncLogStore = localforage.createInstance({ name: "infinite-canvas", storeName: "lip_sync_generation_logs" });
+const lipSyncDraftStore = localforage.createInstance({ name: "infinite-canvas", storeName: "lip_sync_drafts" });
 const objectUrls = new Map<string, string>();
 const previewUrls = new Map<string, string>();
 const previewListeners = new Set<() => void>();
@@ -142,9 +146,11 @@ function throwIfAborted(signal?: AbortSignal) {
 
 export async function resolveImageUrl(storageKey?: string, fallback = "") {
     if (!storageKey) return fallback;
+    if (await isMediaDeleted(storageKey)) return "";
     const cached = objectUrls.get(storageKey);
     if (cached) return cached;
     const blob = await store.getItem<Blob>(storageKey);
+    if (await isMediaDeleted(storageKey)) return "";
     if (!blob) return fallback;
     const url = URL.createObjectURL(blob);
     objectUrls.set(storageKey, url);
@@ -173,10 +179,11 @@ export function getImagePreviewRevision() {
 }
 
 export async function ensureImagePreview(storageKey?: string) {
-    if (!storageKey) return undefined;
+    if (!storageKey || await isMediaDeleted(storageKey)) return undefined;
     const cached = previewUrls.get(storageKey);
     if (cached) return cached;
     const stored = await previewStore.getItem<StoredImagePreview>(storageKey).catch(() => null);
+    if (await isMediaDeleted(storageKey)) return undefined;
     if (stored?.version === IMAGE_PREVIEW_VERSION) return stored.blob ? cacheImagePreview(storageKey, stored.blob) : undefined;
     queueImagePreview(storageKey);
     return undefined;
@@ -193,8 +200,11 @@ function queueImagePreview(storageKey: string) {
 }
 
 async function storeImagePreview(storageKey: string, original: Blob) {
+    if (await isMediaDeleted(storageKey)) return undefined;
     const preview = await createImageThumbnail(original).catch(() => undefined);
+    if (await isMediaDeleted(storageKey)) return undefined;
     await previewStore.setItem<StoredImagePreview>(storageKey, { version: IMAGE_PREVIEW_VERSION, blob: preview }).catch(() => undefined);
+    if (await isMediaDeleted(storageKey)) { await deleteImagePreview(storageKey); return undefined; }
     return preview ? cacheImagePreview(storageKey, preview) : undefined;
 }
 
@@ -228,16 +238,19 @@ export async function imageToDataUrl(image: { url?: string; dataUrl?: string; st
     return blobToDataUrl(await fetchImageBlob(url, options));
 }
 
-export async function deleteStoredImages(keys: Iterable<string>) {
-    await Promise.all(
-        Array.from(new Set(keys)).map(async (key) => {
-            const url = objectUrls.get(key);
-            if (url) URL.revokeObjectURL(url);
-            objectUrls.delete(key);
-            await deleteImagePreview(key);
-            await store.removeItem(key);
-        }),
-    );
+export async function deleteStoredImages(keys: Iterable<string>, options?: { explicit?: boolean }) {
+    for (const key of new Set(keys)) {
+        if (options?.explicit) await markMediaDeleted(key);
+        await store.removeItem(key);
+        const url = objectUrls.get(key);
+        if (url) URL.revokeObjectURL(url);
+        objectUrls.delete(key);
+        await deleteImagePreview(key);
+        if (options?.explicit) {
+            await previewStore.removeItem(key);
+            if (await previewStore.getItem(key)) throw new Error(`图片缩略图删除失败：${key}`);
+        }
+    }
 }
 
 type CleanupUsedData = unknown | (() => unknown);
@@ -249,10 +262,17 @@ function currentCleanupData(usedData: CleanupUsedData) {
 async function collectUsedImageKeys(usedData: CleanupUsedData) {
     const usedKeys = collectImageStorageKeys(currentCleanupData(usedData));
     await Promise.all([
+        digitalHumanLogStore.iterate((value) => { collectImageStorageKeys(value, usedKeys); }),
         imageLogStore.iterate((value) => {
             collectImageStorageKeys(value, usedKeys);
         }),
         videoLogStore.iterate((value) => {
+            collectImageStorageKeys(value, usedKeys);
+        }),
+        lipSyncLogStore.iterate((value) => {
+            collectImageStorageKeys(value, usedKeys);
+        }),
+        lipSyncDraftStore.iterate((value) => {
             collectImageStorageKeys(value, usedKeys);
         }),
     ]);

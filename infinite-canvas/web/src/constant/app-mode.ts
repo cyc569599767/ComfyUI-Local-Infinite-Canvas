@@ -31,6 +31,7 @@ export const LOCAL_GATEWAY_MODELS = [
     { name: "video-h3-frames", label: "H3 首尾帧", capability: "video" as const, imageInputs: 2 },
     { name: "video-h3-fast", label: "H3 极速草稿", capability: "video" as const, imageInputs: 2 },
     { name: "video-h3-ref2va", label: "H3 多参", capability: "video" as const, imageInputs: 6 },
+    { name: "video-hyperflow-ref2va-6p2", label: "H3 HyperFlow Flash INT8", capability: "video" as const, imageInputs: 6 },
     { name: "video-h3-character-swap", label: "H3 角色替换", capability: "video" as const, imageInputs: 6 },
     { name: "video-h3-t2v-novdn", label: "H3 文生视频（无VDN）", capability: "video" as const, imageInputs: 0 },
     { name: "video-h3-frames-novdn", label: "H3 首尾帧（无VDN）", capability: "video" as const, imageInputs: 2 },

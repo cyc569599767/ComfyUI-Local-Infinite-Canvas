@@ -66,14 +66,11 @@ export default function CanvasPage({ embedded = false }: { embedded?: boolean } 
     if (hydrated && (mode === "new" || mode === "recent")) return <main className="flex h-full items-center justify-center bg-background text-sm text-stone-500">{t("canvas.opening")}</main>;
 
     return (
-        <main className={cn("h-full overflow-auto bg-background text-stone-950 dark:text-stone-100", embedded && "min-h-0 flex-1")}>
-            <div className={cn("mx-auto flex w-full max-w-6xl flex-col gap-8 px-6", embedded ? "py-6" : "py-10")}>
-                <header className={cn("flex flex-wrap items-end justify-between gap-4", embedded ? "border-b border-stone-200 pb-4 dark:border-stone-800" : "border-b border-stone-200 pb-6 dark:border-stone-800")}>
-                    <div>
-                        {embedded ? null : <p className="text-xs text-stone-500">{t("canvas.library")}</p>}
-                        <h1 className={cn("font-semibold", embedded ? "text-2xl" : "mt-3 text-3xl")}>{libraryTitle}</h1>
-                    </div>
-                    <div className="flex items-center gap-2">
+        <main className={cn("app-fixed-layout bg-background text-stone-950 dark:text-stone-100", embedded && "min-h-0 flex-1")}>
+            <div className="app-page-content app-fixed-layout gap-3">
+                <header className="app-page-header app-fixed-header border-b border-border pb-3" data-fixed-title>
+                    <h1 className="app-page-title">{libraryTitle}</h1>
+                    <div className="flex flex-wrap items-center gap-2">
                         {selectedIds.length ? (
                             <>
                                 <Button disabled={!hydrated} icon={<Download className="size-4" />} onClick={() => void exportCanvasProjects(projects.filter((project) => selectedIds.includes(project.id)), `${libraryTitle}-${selectedIds.length}`)}>
@@ -98,6 +95,7 @@ export default function CanvasPage({ embedded = false }: { embedded?: boolean } 
                     </div>
                 </header>
 
+                <div className="app-scroll-body thin-scrollbar" data-scroll-body>
                 {!hydrated ? (
                     <section className="flex min-h-[360px] items-center justify-center border-y border-stone-200 text-sm text-stone-500 dark:border-stone-800">{t("canvas.loading")}</section>
                 ) : projects.length ? (
@@ -115,6 +113,7 @@ export default function CanvasPage({ embedded = false }: { embedded?: boolean } 
                         </Button>
                     </section>
                 )}
+                </div>
             </div>
 
             <input ref={inputRef} type="file" accept="application/zip,.zip" className="hidden" onChange={(event) => void importCanvas(event.target.files?.[0])} />

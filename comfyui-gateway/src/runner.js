@@ -2,6 +2,7 @@ import path from "node:path";
 
 import { creationOutputParams } from "./creation-output-names.js";
 import { applyBindings } from "./bindings.js";
+import { applyLipSyncGraph } from "./lip-sync.js";
 import { applyLoraChain } from "./lora-chain.js";
 import { applyKrea2Mode } from "./krea2-mode.js";
 import { applyQwenHybridMode } from "./qwen-t2i-mode.js";
@@ -144,6 +145,7 @@ export async function runWorkflow({ entry, context, comfy, timeoutMs = 10 * 60 *
   const { params, assetName } = creationOutputParams(resolved, resolved.baseModelParams ? { ...resolved.baseModelParams, ...(context.params || {}) } : context.params);
   const stats = {};
   let baseWorkflow = applyMainModelFile(applyBindings(resolved.workflow, resolved, { ...context, params }, { logger, stats }), resolved.strictModelNames ? "" : resolved.mainModelFile);
+  baseWorkflow = applyLipSyncGraph(baseWorkflow, { entry: resolved, context: { ...context, params }, stats });
   // 图像质量档位（上游 F 项）：fast/quality/ultra + Sage 加速。
   // 本地默认不传档位参数时完全跳过，保证既有出图链零变化；
   // 各 apply* 内部另有 entry.id 守卫，结构不匹配时原样返回。
@@ -310,6 +312,7 @@ export async function runWorkflow({ entry, context, comfy, timeoutMs = 10 * 60 *
             }
           }
         }
+        await comfy.registerGeneratedOutput?.({ file, buffer: viewed.buffer, promptId, requestId });
         const mimeType = /^application\/octet-stream$/i.test(viewed.contentType) ? mimeFromFilename(file.filename) : viewed.contentType;
         outputs.push({
           buffer: viewed.buffer,

@@ -6,7 +6,7 @@ Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{getIte
 const {defaultConfig}=await import('../src/stores/use-config-store');
 const {buildGenerationConfig}=await import('../src/lib/canvas/canvas-generation-helpers');
 const {resolveVideoWorkflowMode}=await import('../src/lib/canvas/video-model-mode');
-const {createVideoGenerationTask,createVideoUpscaleTask}=await import('../src/services/api/video');
+const {createVideoGenerationTask,createVideoUpscaleTask,ensureVideoTaskSupport}=await import('../src/services/api/video');
 const {buildNodeGenerationContext}=await import('../src/components/canvas/canvas-node-generation');
 const {requestLocalAudioGeneration}=await import('../src/services/api/audio');
 const requests:FormData[]=[];
@@ -122,6 +122,119 @@ test('创作音色音乐和视频请求携带语义名称不把名称混入提�
  }
  await createVideoGenerationTask({...selected('creation-video-h3-768'),params:{assetName:'灯塔重逢-视频'}},'镜头运动描述',[pic]);
  expect(JSON.parse(String(requests.at(-1)!.get('params'))).assetName).toBe('灯塔重逢-视频');
+});
+
+test('Hyperflow uploads each logical reference exactly once and preserves identical first/last frames',async()=>{
+ const c={...selected('video-hyperflow-ref2va-6p2'),videoMode:'frames',frameMode:'both' as const};
+ await createVideoGenerationTask(c,'Prompt',[pic,pic]);
+ let body=requests.at(-1)!;
+ expect(body.getAll('first_frame')).toHaveLength(1);expect(body.getAll('last_frame')).toHaveLength(1);
+ expect(body.getAll('images')).toHaveLength(0);expect(body.get('model')).toBe('video-hyperflow-ref2va-6p2');
+ await createVideoGenerationTask({...c,videoMode:'reference'},'Prompt',[pic,pic],{videos:[vid],audios:[aud,aud]});
+ body=requests.at(-1)!;
+ expect(body.getAll('images')).toHaveLength(2);expect(body.getAll('image[]')).toHaveLength(0);
+ expect(body.getAll('video[]')).toHaveLength(1);expect(body.getAll('audio[]')).toHaveLength(2);
+ for(const frameMode of ['first','last'] as const){
+  await createVideoGenerationTask({...c,frameMode},'Prompt',[pic]);body=requests.at(-1)!;
+  expect(body.getAll(`${frameMode}_frame`)).toHaveLength(1);expect(body.getAll('images')).toHaveLength(0);
+ }
+ await expect(createVideoGenerationTask(c,'Prompt',[pic])).rejects.toThrow('首尾帧');
+ await expect(createVideoGenerationTask({...c,videoMode:'text'},'Prompt',[pic])).rejects.toThrow('文生视频');
+ await expect(createVideoGenerationTask({...c,videoMode:'reference'},'Prompt',Array.from({length:7},()=>pic))).rejects.toThrow('最多');
+});
+
+test('对口型拒绝只有通用视频协议但未加载对口型运行器的旧网关',async()=>{
+ let lipSync:number|undefined;
+ const caps=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>Response.json({clientTaskId:true,...(lipSync===undefined?{}:{lipSync})})});
+ try{
+  const c={...config,channels:[],baseUrl:`http://127.0.0.1:${caps.port}/v1`,model:'video-h3-pika-lipsync',videoModel:'video-h3-pika-lipsync'};
+  await expect(ensureVideoTaskSupport(c)).rejects.toThrow('网关');
+  await ensureVideoTaskSupport({...c,model:'video-h3-t2v',videoModel:'video-h3-t2v'});
+  lipSync=1;await ensureVideoTaskSupport(c);
+ }finally{caps.stop(true);}
+});
+
+test('Pika对口型发送唯一视觉素材和驱动音频，不重复图片或丢弃参考模式',async()=>{
+ const c={...selected('video-h3-pika-lipsync'),videoMode:'text',params:{steps:8,loraStrength:0.75,firstSeconds:0,attention:'pytorch attention'}};
+ await createVideoGenerationTask(c,'人物自然说话',[pic],{audios:[aud]});
+ let body=requests.at(-1)!;expect(body.get('mode')).toBe('reference');expect(body.getAll('images')).toHaveLength(1);expect(body.getAll('image[]')).toHaveLength(0);expect(body.getAll('audio[]')).toHaveLength(1);
+ expect(JSON.parse(String(body.get('params')))).toEqual(c.params);
+ await createVideoGenerationTask(c,'人物自然说话',[],{videos:[vid],audios:[aud]});
+ body=requests.at(-1)!;expect(body.getAll('images')).toHaveLength(0);expect(body.getAll('video[]')).toHaveLength(1);expect(body.getAll('audio[]')).toHaveLength(1);
+ const before=requests.length;
+ await expect(createVideoGenerationTask(c,'x',[pic])).rejects.toThrow('驱动音频');
+ await expect(createVideoGenerationTask(c,'x',[pic],{videos:[vid],audios:[aud]})).rejects.toThrow('驱动音频');
+ await expect(createVideoGenerationTask(c,'x',[],{audios:[aud]})).rejects.toThrow('驱动音频');
+ expect(requests.length).toBe(before);
+});
+
+test('对口型资产标题无后缀时按音频MIME补上传名，原素材和音频字节不变',async()=>{
+ const c=selected('video-h3-pika-lipsync');
+ for(const [name,mime,expected] of [
+  ['音色设计 · 你好','audio/wav','音色设计 · 你好.wav'],
+  ['第1句.版本2','audio/x-wav','第1句.版本2.wav'],
+  ['配音','audio/mpeg','配音.mp3'],
+  ['声音','audio/x-m4a','声音.m4a'],
+  ['歌曲','audio/flac','歌曲.flac'],
+  ['录音','audio/ogg;codecs=opus','录音.ogg'],
+  ['原文件.WAV','audio/wav','原文件.WAV'],
+ ]){
+  const reference={...aud,name,type:mime,url:`data:${mime};base64,UklGRiQAAABXQVZF`};
+  const before=JSON.stringify(reference);
+  await createVideoGenerationTask(c,'人物说话',[pic],{audios:[reference]});
+  const file=requests.at(-1)!.get('audio[]') as File;
+  expect(file.name).toBe(expected);
+  expect(Array.from(new Uint8Array(await file.arrayBuffer()))).toEqual(Array.from(Uint8Array.from(atob('UklGRiQAAABXQVZF'),c=>c.charCodeAt(0))));
+  expect(JSON.stringify(reference)).toBe(before);
+ }
+});
+
+test('无MIME历史音频从容器头补后缀，未知内容不假冒MP3且空文件不提交',async()=>{
+ const c=selected('video-h3-pika-lipsync');
+ for(const metadataType of ['', 'audio/*', 'application/octet-stream']){
+  await createVideoGenerationTask(c,'x',[pic],{audios:[{...aud,name:'历史配音',type:metadataType,url:'data:application/octet-stream;base64,UklGRiQAAABXQVZF'}]});
+  const file=requests.at(-1)!.get('audio[]') as File;
+  expect(file.name).toBe('历史配音.wav');
+  // multipart 解析器可能把 audio/wav 规范化为等价 audio/x-wav。
+  expect(['audio/wav','audio/x-wav']).toContain(file.type);
+ }
+ await createVideoGenerationTask(c,'x',[pic],{audios:[{...aud,name:'未知资产',type:'',url:'data:application/octet-stream;base64,eHl6'}]});
+ expect((requests.at(-1)!.get('audio[]') as File).name).toBe('未知资产');
+ const before=requests.length;
+ await expect(createVideoGenerationTask(c,'x',[pic],{audios:[{...aud,name:'empty.wav',url:'data:audio/wav;base64,'}]})).rejects.toThrow();
+ expect(requests.length).toBe(before);
+});
+
+test('视频资产无后缀按容器MIME命名，常规文件名及媒体内容不变',async()=>{
+ await createVideoGenerationTask(selected('video-h3-pika-lipsync'),'x',[],{videos:[{...vid,name:'人物视频'}],audios:[aud]});
+ const file=requests.at(-1)!.get('video[]') as File;
+ expect(file.name).toBe('人物视频.mp4');expect(file.type).toBe('video/mp4');
+});
+
+test('无后缀资产真实WAV经前端multipart和网关ffprobe验证通过，不执行采样',async()=>{
+ const {validateLipSyncRequest}=await import('../../../comfyui-gateway/src/lip-sync.js');
+ const wave=Buffer.alloc(44+4000);
+ wave.write('RIFF');wave.writeUInt32LE(wave.length-8,4);wave.write('WAVEfmt ',8);wave.writeUInt32LE(16,16);
+ wave.writeUInt16LE(1,20);wave.writeUInt16LE(1,22);wave.writeUInt32LE(8000,24);wave.writeUInt32LE(16000,28);
+ wave.writeUInt16LE(2,32);wave.writeUInt16LE(16,34);wave.write('data',36);wave.writeUInt32LE(4000,40);
+ const seen:any[]=[];
+ const gate=Bun.serve({hostname:'127.0.0.1',port:0,fetch:async req=>{
+  try{
+   const form=await req.formData(),body:Record<string,string>={},files:any[]=[];
+   for(const [field,value] of form.entries())if(typeof value==='string')body[field]=value;else files.push({fieldname:field,originalname:value.name,mimetype:value.type,buffer:Buffer.from(await value.arrayBuffer())});
+   const checked=await validateLipSyncRequest({body,files});
+   const audio=files.find(f=>f.fieldname==='audio[]');
+   seen.push({name:audio.originalname,bytes:audio.buffer,duration:checked.audioDuration});
+   return Response.json({id:'fixture-task',status:'queued'});
+  }catch(error){return Response.json({error:{message:String(error)}},{status:422});}
+ }});
+ const url=URL.createObjectURL(new Blob([wave],{type:'audio/wav'}));
+ try{
+  const c={...config,channels:[],baseUrl:`http://127.0.0.1:${gate.port}/v1`,model:'video-h3-pika-lipsync',videoModel:'video-h3-pika-lipsync',size:'480x480',params:{steps:8}};
+  await createVideoGenerationTask(c,'人物说话',[pic],{audios:[{...aud,name:'音色设计 · 测试',url,type:'audio/*'}]});
+  expect(seen).toHaveLength(1);expect(seen[0].name.endsWith('.wav')).toBe(true);
+  expect(seen[0].bytes).toEqual(wave);expect(seen[0].duration).toBe(0.25);
+ }finally{URL.revokeObjectURL(url);gate.stop(true);}
 });
 
 test('no-reference request does not manufacture media to bypass server validation',async()=>{

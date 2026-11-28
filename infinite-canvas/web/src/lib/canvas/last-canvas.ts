@@ -60,6 +60,22 @@ export function resolveResumeCanvasId(lastId: string, projectIds: string[]): str
 }
 
 /**
+ * 侧栏从其它菜单返回时继续最后打开的画布；已在画布区则仍回画布库。
+ * 只供显式点击使用，不改变首页启动及 /canvas 的列表路由语义。
+ * 异步恢复完成前不使用旧记录，也不能因此清掉有效记录。
+ */
+export function resolveCanvasMenuPath({ canvasActive, hydrated, lastId, projectIds }: {
+    canvasActive: boolean;
+    hydrated: boolean;
+    lastId: string;
+    projectIds: string[];
+}): string {
+    if (canvasActive || !hydrated) return "/canvas";
+    const id = resolveResumeCanvasId(lastId, projectIds);
+    return id ? `/canvas/${encodeURIComponent(id)}` : "/canvas";
+}
+
+/**
  * 本会话是否已经处理过「自动恢复」。
  *
  * 自动跳转已移除，但标记本身保留：它同时用来表示「用户这次已经主动进过首页」，

@@ -35,6 +35,12 @@ export function getAntThemeConfig(dark: boolean): ThemeConfig {
         algorithm: dark ? antdTheme.darkAlgorithm : antdTheme.defaultAlgorithm,
         cssVar: { key: dark ? "infinite-canvas-dark" : "infinite-canvas-light" },
         token: {
+            // Shared compact controls; preserve explicit small controls and canvas sizing.
+            fontSize: 14,
+            borderRadius: 8,
+            controlHeight: 32,
+            controlHeightLG: 36,
+            controlHeightSM: 24,
             colorPrimary: color.primary,
             colorInfo: color.primary,
             colorLink: color.primary,
@@ -47,6 +53,8 @@ export function getAntThemeConfig(dark: boolean): ThemeConfig {
             controlItemBgActiveHover: color.itemSelectedHoverBg,
         },
         components: {
+            Card: { bodyPadding: 16, headerHeight: 40 },
+            Form: { itemMarginBottom: 16 },
             Button: {
                 primaryShadow: "none",
             },

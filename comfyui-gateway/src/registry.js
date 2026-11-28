@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { deepClone, isPlainObject, nowIso, readJsonFile, slugify, truncate, writeJsonAtomic } from "./util.js";
 import { baseModelDefault, decorateEntry, findUnetLoader, listBaseModels, listModelDescriptors, resolveBaseModelFile, resolveBaseModelVariant } from "./base-models.js";
+import { isModelConfigurable } from "./workflow-model-overrides.js";
 
 const REGISTRY_FILE = "registry.json";
 const TYPE_PREFIX = { image: "image", video: "video", audio: "audio", text: "text" };
@@ -260,11 +261,15 @@ export function createRegistry({ dir, maxWorkflowBytes = 5 * 1024 * 1024, logger
           continue;
         }
         const id = raw.id || slugify(raw.name || path.basename(filePath, ".json"), `workflow-${Date.now()}`);
-        const workflow = raw.source?.kind === "creation-reference" ? workflowOverride(id, deepClone(templateWorkflow)) : templateWorkflow;
+        const workflow = isModelConfigurable({ ...raw, id }) ? workflowOverride(id, deepClone(templateWorkflow)) : templateWorkflow;
         const type = inferType(workflow, raw.type);
-        const name = raw.strictModelNames ? (raw.name || id) : ensureTypePrefix(raw.name || id, type);
+        // 桌面保留用户注册表，升级不能只依赖新版 registry.json 的标记。
+        // 此专用入口的权重契约在加载时执行，不改写用户文件。
+        const strictModelNames = raw.strictModelNames === true || id === "video-hyperflow-ref2va-6p2";
+        const name = strictModelNames ? (raw.name || id) : ensureTypePrefix(raw.name || id, type);
         const entry = {
           ...raw,
+          strictModelNames,
           id,
           name,
           type,
@@ -347,6 +352,7 @@ export function createRegistry({ dir, maxWorkflowBytes = 5 * 1024 * 1024, logger
       // 后者还会牵动模型名严格匹配，不能为了「不丢素材」而顺带收紧模型解析。
       strictMedia: entry.strictMedia === true,
       audioMode: entry.audioMode,
+      ...(entry.lipSync ? { lipSync: entry.lipSync } : {}),
       outputNodes: entry.outputNodes,
       file: entry.file,
       bindings: entry.bindings || {},

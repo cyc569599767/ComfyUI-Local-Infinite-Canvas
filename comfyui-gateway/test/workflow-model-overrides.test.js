@@ -5,16 +5,19 @@ import path from "node:path";
 import { once } from "node:events";
 import { test } from "node:test";
 
+import { buildContext } from "../src/bindings.js";
 import { ALL_CREATION_WORKFLOWS as CREATION_WORKFLOWS } from "../src/creation-workflows.js";
 import { MODEL_LOADER_SPECS } from "../src/model-loaders.js";
 import { createRegistry } from "../src/registry.js";
 import { runWorkflow } from "../src/runner.js";
 import { createGatewayApp, stopGateway } from "../src/server.js";
-import { createWorkflowModelOverrideStore, workflowModelFields } from "../src/workflow-model-overrides.js";
+import { assertModelConfigurable, createWorkflowModelOverrideStore, workflowModelFields } from "../src/workflow-model-overrides.js";
 
 process.env.DISABLE_NODE_BOOTSTRAP = "1";
 const KREA = "creation-image-krea2";
 const H3 = "creation-video-h3-768";
+const ANIME_TO_REAL = "image-qwen21-anime-to-real";
+const LOCAL6 = "image-qwen21-anime-to-real-local6";
 const change = (nodeId, input, value) => ({ nodeId, input, value });
 const fileAlt = (classType, input) => `installed/${classType}-${input}.safetensors`;
 
@@ -25,9 +28,18 @@ async function fixture(t) {
   await fsp.mkdir(workflowDir);
   const graphs = new Map(), bytes = new Map(), info = {};
   const regular = { ...CREATION_WORKFLOWS[0], id: "image-regular", name: "image-regular", source: { kind: "json" }, strictModelNames: false };
-  const registryBytes = JSON.stringify({ version: 1, workflows: [...CREATION_WORKFLOWS, regular] });
+  const bundled = JSON.parse(await fsp.readFile(path.resolve(import.meta.dirname, "../workflows/registry.json"), "utf8"));
+  const anime = bundled.workflows.find((entry) => entry.id === ANIME_TO_REAL);
+  const local6 = bundled.workflows.find((entry) => entry.id === LOCAL6);
+  assert.ok(anime);
+  assert.ok(local6);
+  const entries = [...CREATION_WORKFLOWS, anime, local6];
+  const lookalike = { ...anime, id: `${ANIME_TO_REAL}-copy`, name: `${ANIME_TO_REAL}-copy` };
+  const localLookalike = { ...local6, id: `${LOCAL6}-copy`, name: `${LOCAL6}-copy` };
+  const unknownCreation = { ...CREATION_WORKFLOWS[0], id: "creation-image-unknown", name: "creation-image-unknown" };
+  const registryBytes = JSON.stringify({ version: 1, workflows: [...entries, regular, lookalike, localLookalike, unknownCreation] });
   await fsp.writeFile(path.join(workflowDir, "registry.json"), registryBytes);
-  for (const entry of CREATION_WORKFLOWS) {
+  for (const entry of entries) {
     const text = await fsp.readFile(path.resolve(import.meta.dirname, "../workflows", entry.file), "utf8");
     bytes.set(entry.file, text);
     await fsp.writeFile(path.join(workflowDir, entry.file), text);
@@ -92,6 +104,300 @@ async function fixture(t) {
     },
   };
 }
+
+test("动漫转真人仅开放精确 ID，旧创作 whitelist 和来源限制不变", async (t) => {
+  const f = await fixture(t);
+  assert.doesNotThrow(() => assertModelConfigurable({ id: ANIME_TO_REAL }));
+  assert.doesNotThrow(() => assertModelConfigurable({ id: LOCAL6 }));
+  assert.throws(() => assertModelConfigurable({ id: KREA, source: { kind: "json" } }), { code: "workflow_models_forbidden" });
+  for (const id of ["image-regular", `${ANIME_TO_REAL}-copy`, `${LOCAL6}-copy`, "creation-image-unknown"]) {
+    for (const body of [undefined, { reset: true }, { overrides: [change("480", "unet_name", "installed.safetensors")] }]) {
+      const response = await f.models(id, body);
+      assert.equal(response.status, 403, id);
+      assert.equal(response.data.error.code, "workflow_models_forbidden");
+    }
+  }
+  const store = createWorkflowModelOverrideStore({ dataDir: f.dataDir });
+  for (const id of [ANIME_TO_REAL, `${ANIME_TO_REAL}-copy`, "creation-image-unknown"]) {
+    await store.update(id, { overrides: [{ nodeId: "480", input: "unet_name", classType: "UNETLoader", value: "installed/qwen_image_2.1_bf16.safetensors" }] });
+  }
+  const restarted = createWorkflowModelOverrideStore({ dataDir: f.dataDir });
+  await restarted.load();
+  const graph = f.graphs.get(ANIME_TO_REAL);
+  assert.equal(restarted.apply(ANIME_TO_REAL, graph)["480"].inputs.unet_name, "installed/qwen_image_2.1_bf16.safetensors");
+  for (const id of [`${ANIME_TO_REAL}-copy`, "creation-image-unknown"]) assert.deepEqual(restarted.apply(id, graph), graph);
+  assert.equal(f.scanCalls, 0);
+  await f.assertTemplatesUnchanged();
+});
+
+test("动漫转真人通过真实 HTTP 显式配置五项本地权重，registry 与重启持久化生效且重置保持 strict", async (t) => {
+  const f = await fixture(t);
+  const graph = f.graphs.get(ANIME_TO_REAL);
+  const selected = [
+    change("480", "unet_name", "installed/qwen_image_2.1_bf16.safetensors"),
+    change("481", "clip_name", "installed/qwen3_vl_8b_fp8_scaled.safetensors"),
+    change("482", "vae_name", "installed/qwen_image_2.1_vae_bf16.safetensors"),
+    change("491", "lora_name", "installed/QI2.1-Anime-to-Real-lora.safetensors"),
+    change("495", "lora_name", "installed/Qwen-Image-2.1-viggle-turbo-4step-lora.safetensors"),
+  ];
+  for (const item of selected) {
+    const node = graph[item.nodeId];
+    const options = f.info[node.class_type].input.required[item.input][0];
+    options.splice(options.indexOf(node.inputs[item.input]), 1, item.value);
+  }
+  const before = await f.models(ANIME_TO_REAL);
+  assert.equal(before.status, 200);
+  assert.equal(before.data.fields.length, 5);
+  assert.equal(f.scanCalls, 0);
+  assert.ok(before.data.fields.every((field) => !field.overridden));
+  await f.gateway.setup.scan();
+  assert.equal(f.gateway.setup.isAvailable(ANIME_TO_REAL), false);
+  const original = graph["480"].inputs.unet_name;
+  const diagnostics = (await f.request(`/api/setup/diagnostics?workflowId=${ANIME_TO_REAL}`)).data.workflow;
+  assert.equal(diagnostics.loaders.find((row) => row.nodeId === "480").effective, original);
+  assert.equal(diagnostics.loaders.find((row) => row.nodeId === "480").alias, null);
+  const response = await f.models(ANIME_TO_REAL, { overrides: selected });
+  assert.equal(response.status, 200, JSON.stringify(response.data));
+  assert.ok(response.data.fields.every((field) => field.available && field.overridden));
+  assert.equal(f.gateway.setup.isAvailable(ANIME_TO_REAL), true);
+  assert.equal(f.gateway.setup.registrySnapshotCurrent(), true);
+  const storePath = path.join(f.dataDir, "workflow-model-overrides.json");
+  const persisted = await fsp.readFile(storePath, "utf8");
+  assert.deepEqual(JSON.parse(persisted).workflows[ANIME_TO_REAL], selected.map((item) => ({ ...item, classType: graph[item.nodeId].class_type })));
+  for (const bad of ["missing.safetensors", "../outside.safetensors"]) {
+    assert.equal((await f.models(ANIME_TO_REAL, { overrides: [change("480", "unet_name", bad)] })).status, 400);
+    assert.equal(await fsp.readFile(storePath, "utf8"), persisted);
+  }
+  let submitted;
+  await runWorkflow({
+    entry: { ...f.gateway.registry.resolve(ANIME_TO_REAL), mainModelFile: "must-not-be-used.safetensors" },
+    context: buildContext({ prompt: "保留构图并转换真实摄影", uploadedImages: [{ name: "anime.png", subfolder: "" }], params: { seed: 73 } }),
+    modelAliasFor: f.gateway.setup.modelAliasFor, loaderSpecs: f.gateway.setup.modelLoaderSpecs(),
+    comfy: {
+      submit: async (workflow) => { submitted = workflow; return { promptId: "anime-model-config-mock" }; },
+      history: async () => ({ status: { completed: true }, outputs: { "490": { images: [{ filename: "mock.png", type: "output" }] } } }),
+      view: async () => ({ buffer: Buffer.alloc(0), contentType: "image/png" }),
+    },
+  });
+  for (const item of selected) assert.equal(submitted[item.nodeId].inputs[item.input], item.value);
+  assert.equal(submitted["485"].inputs.steps, 8);
+  assert.equal(submitted["485"].inputs.sampler_name, "euler");
+  assert.equal(submitted["485"].inputs.scheduler, "simple");
+  const configuredGraph = structuredClone(f.gateway.registry.resolve(ANIME_TO_REAL).workflow);
+  await f.restart();
+  assert.deepEqual(f.gateway.registry.resolve(ANIME_TO_REAL).workflow, configuredGraph);
+  const restored = await f.models(ANIME_TO_REAL);
+  assert.equal(restored.status, 200);
+  assert.ok(restored.data.fields.every((field) => field.available && field.overridden));
+  assert.equal(await fsp.readFile(storePath, "utf8"), persisted);
+  await f.gateway.setup.scan();
+  assert.equal(f.gateway.setup.isAvailable(ANIME_TO_REAL), true);
+  assert.ok((await f.request("/v1/models")).data.data.some((model) => model.id === ANIME_TO_REAL));
+  for (const entry of [f.gateway.registry.resolveModel(ANIME_TO_REAL).entry, f.gateway.registry.listModels().find((model) => model.baseId === ANIME_TO_REAL).entry]) {
+    assert.equal(entry.strictModelNames, true);
+    assert.deepEqual(entry.workflow, configuredGraph);
+    assert.deepEqual(entry.templateWorkflow, graph);
+  }
+  for (const originalEntry of CREATION_WORKFLOWS) assert.deepEqual(f.gateway.registry.resolve(originalEntry.id).workflow, f.graphs.get(originalEntry.id));
+  assert.deepEqual(f.gateway.registry.resolve(`${ANIME_TO_REAL}-copy`).workflow, graph);
+  assert.equal((await f.models(ANIME_TO_REAL, { reset: true })).status, 200);
+  assert.equal(f.gateway.setup.isAvailable(ANIME_TO_REAL), false);
+  assert.equal(JSON.parse(await fsp.readFile(storePath, "utf8")).workflows[ANIME_TO_REAL], undefined);
+  await f.restart();
+  assert.deepEqual(f.gateway.registry.resolve(ANIME_TO_REAL).workflow, graph);
+  assert.equal(f.gateway.registry.resolve(ANIME_TO_REAL).strictModelNames, true);
+  assert.ok((await f.models(ANIME_TO_REAL)).data.fields.every((field) => !field.overridden));
+  await f.assertTemplatesUnchanged();
+});
+
+test("动漫转真人拒绝已知跨架构权重，但不套用创作 Turbo 专用限制", async (t) => {
+  const f = await fixture(t);
+  const graph = f.graphs.get(ANIME_TO_REAL);
+  const incompatible = [
+    change("480", "unet_name", "qwen_image_edit_2511_fp8.safetensors"),
+    change("480", "unet_name", "qwen_image_edit_2509_fp8.safetensors"),
+    change("481", "clip_name", "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors"),
+    change("481", "clip_name", "qwen_2.5_vl_7b.safetensors"),
+    change("482", "vae_name", "qwen_image_vae.safetensors"),
+    change("491", "lora_name", "Qwen-Image-Edit-2511-Lightning.safetensors"),
+  ];
+  for (const item of incompatible) f.info[graph[item.nodeId].class_type].input.required[item.input][0].push(item.value);
+  const fields = (await f.models(ANIME_TO_REAL)).data.fields;
+  for (const item of incompatible) {
+    const field = fields.find((field) => field.nodeId === item.nodeId && field.input === item.input);
+    assert.equal(field.options.includes(item.value), false);
+    assert.ok(field.rejectedOptions.some((option) => option.value === item.value));
+    const response = await f.models(ANIME_TO_REAL, { overrides: [item] });
+    assert.equal(response.status, 409, JSON.stringify(response.data));
+    assert.equal(response.data.error.code, "incompatible_workflow_model");
+  }
+  const selected = "installed/qwen_image_2.1_bf16.safetensors";
+  f.info.UNETLoader.input.required.unet_name[0].push(selected);
+  const response = await f.models(ANIME_TO_REAL, { overrides: [change("480", "unet_name", selected)] });
+  assert.equal(response.status, 200);
+  assert.equal(response.data.fields.find((field) => field.nodeId === "480").value, selected);
+  assert.equal((await f.models("creation-image-qwen21-edit", { overrides: [change("460", "unet_name", selected)] })).status, 409);
+  const store = createWorkflowModelOverrideStore({ dataDir: f.dataDir });
+  await store.load();
+  const badModel = incompatible[0];
+  await store.update(ANIME_TO_REAL, { overrides: [{ ...badModel, classType: "UNETLoader" }] });
+  await f.restart();
+  await f.gateway.setup.scan();
+  assert.equal(f.gateway.setup.isAvailable(ANIME_TO_REAL), false);
+  assert.ok(f.gateway.setup.workflowStatus(ANIME_TO_REAL).problems.some((problem) => problem.type === "compatibility"));
+  const restored = (await f.models(ANIME_TO_REAL)).data.fields.find((field) => field.nodeId === badModel.nodeId);
+  assert.equal(restored.value, badModel.value);
+  assert.equal(restored.available, false);
+  assert.match(restored.compatibilityError, /2511\/2509/);
+  let submitted = false;
+  await assert.rejects(runWorkflow({
+    entry: f.gateway.registry.resolve(ANIME_TO_REAL),
+    context: buildContext({ prompt: "转换真实摄影", uploadedImages: [{ name: "anime.png", subfolder: "" }] }),
+    comfy: { submit: async () => { submitted = true; return { promptId: "never" }; } },
+  }), { code: "incompatible_workflow_model" });
+  assert.equal(submitted, false);
+  await f.assertTemplatesUnchanged();
+});
+
+test("本地6步模型配置只开放精确ID和同名子目录映射，重启隔离持久化并保持原版与模板", async (t) => {
+  const f = await fixture(t);
+  const graph = f.graphs.get(LOCAL6);
+  const originalGraph = structuredClone(f.gateway.registry.resolve(ANIME_TO_REAL).workflow);
+  const fields = (await f.models(LOCAL6)).data.fields;
+  assert.equal(fields.length, 5);
+  assert.ok(fields.every((field) => field.available && !field.overridden));
+  assert.equal(f.scanCalls, 0);
+  const selected = fields.map((field) => change(field.nodeId, field.input, `installed/${field.defaultValue}`));
+  for (const item of selected) {
+    const node = graph[item.nodeId];
+    const options = f.info[node.class_type].input.required[item.input][0];
+    options.splice(options.indexOf(node.inputs[item.input]), 1, item.value);
+  }
+  const response = await f.models(LOCAL6, { overrides: selected });
+  assert.equal(response.status, 200, JSON.stringify(response.data));
+  assert.ok(response.data.fields.every((field) => field.available && field.overridden));
+  assert.equal(f.gateway.setup.isAvailable(LOCAL6), true);
+  assert.equal(f.gateway.setup.registrySnapshotCurrent(), true);
+  const configured = structuredClone(f.gateway.registry.resolve(LOCAL6).workflow);
+  assert.deepEqual(f.gateway.registry.resolve(LOCAL6).templateWorkflow, graph);
+  assert.deepEqual(f.gateway.registry.resolve(ANIME_TO_REAL).workflow, originalGraph);
+  const persisted = await fsp.readFile(path.join(f.dataDir, "workflow-model-overrides.json"), "utf8");
+  assert.deepEqual(JSON.parse(persisted).workflows[LOCAL6], selected.map((item) => ({ ...item, classType: graph[item.nodeId].class_type })));
+  let submitted;
+  const result = await runWorkflow({
+    entry: { ...f.gateway.registry.resolve(LOCAL6), mainModelFile: "turbo.safetensors" },
+    context: buildContext({ prompt: "保留构图并转换真实摄影", negative: "模糊", uploadedImages: [{ name: "anime.png" }], params: { seed: 73, steps: 20, cfg: 8, realismStrength: 0.6, accelerationStrength: 0 } }),
+    modelAliasFor: f.gateway.setup.modelAliasFor, loaderSpecs: f.gateway.setup.modelLoaderSpecs(),
+    comfy: {
+      submit: async (workflow) => { submitted = workflow; return { promptId: "local6-config-mock" }; },
+      history: async () => ({ status: { completed: true }, outputs: { "490": { images: [{ filename: "mock.png", type: "output" }] } } }),
+      view: async () => ({ buffer: Buffer.alloc(0), contentType: "image/png" }),
+    },
+  });
+  for (const item of selected) assert.equal(submitted[item.nodeId].inputs[item.input], item.value);
+  assert.equal(submitted["485"].class_type, "SamplerCustom");
+  assert.equal(submitted["485"].inputs.noise_seed, 73);
+  assert.equal(result.usedSeed, 73);
+  assert.equal(submitted["485"].inputs.cfg, 1);
+  assert.equal(submitted["497"].inputs.sigmas, "1.0,0.961054,0.918949,0.769302,0.545554,0.222292,0");
+  assert.equal(submitted["495"].inputs.strength_model, 1);
+  assert.equal(submitted["491"].inputs.strength_model, 0.6);
+  await f.restart();
+  assert.deepEqual(f.gateway.registry.resolve(LOCAL6).workflow, configured);
+  assert.deepEqual(f.gateway.registry.resolveModel(LOCAL6).entry.workflow, configured);
+  assert.equal(f.gateway.registry.resolveModel(LOCAL6).entry.strictModelNames, true);
+  assert.deepEqual(f.gateway.registry.listModels().find((model) => model.baseId === LOCAL6).entry.workflow, configured);
+  assert.deepEqual(f.gateway.registry.resolve(ANIME_TO_REAL).workflow, originalGraph);
+  assert.deepEqual(f.gateway.registry.resolve(`${LOCAL6}-copy`).workflow, graph);
+  for (const entry of CREATION_WORKFLOWS) assert.deepEqual(f.gateway.registry.resolve(entry.id).workflow, f.graphs.get(entry.id));
+  assert.equal(await fsp.readFile(path.join(f.dataDir, "workflow-model-overrides.json"), "utf8"), persisted);
+  assert.ok((await f.models(LOCAL6)).data.fields.every((field) => field.available && field.overridden));
+  assert.equal((await f.models(LOCAL6, { reset: true })).status, 200);
+  assert.equal(JSON.parse(await fsp.readFile(path.join(f.dataDir, "workflow-model-overrides.json"), "utf8")).workflows[LOCAL6], undefined);
+  await f.restart();
+  assert.deepEqual(f.gateway.registry.resolve(LOCAL6).workflow, graph);
+  assert.deepEqual(f.gateway.registry.resolve(ANIME_TO_REAL).workflow, originalGraph);
+  assert.equal(f.gateway.registry.resolve(LOCAL6).strictModelNames, true);
+  assert.ok((await f.models(LOCAL6)).data.fields.every((field) => !field.overridden));
+  await f.assertTemplatesUnchanged();
+});
+
+test("本地6步拒绝Turbo底模和替换加速LoRA，拒绝普通非指定权重且整批不写入", async (t) => {
+  const f = await fixture(t);
+  const graph = f.graphs.get(LOCAL6);
+  const incompatible = [
+    change("480", "unet_name", "qwen_image_2.1_turbo_int8_convrot.safetensors"),
+    change("480", "unet_name", "qwen_image_edit_2511_fp8.safetensors"),
+    change("480", "unet_name", "qwen_image_2.1_fp8.safetensors"),
+    change("481", "clip_name", "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors"),
+    change("481", "clip_name", "qwen_2.5_vl_7b.safetensors"),
+    change("481", "clip_name", "qwen3vl_8b_bf16.safetensors"),
+    change("482", "vae_name", "qwen_image_vae.safetensors"),
+    change("491", "lora_name", "QI2.1-Anime-to-Real-lora.safetensors"),
+    change("491", "lora_name", "p_q_image_2.1_6_steps_v0.2_comfyui_bf16.safetensors"),
+    change("495", "lora_name", "Qwen-Image-2.1-viggle-turbo-4step-lora.safetensors"),
+    change("495", "lora_name", "p_q_image_2.1_6_steps_v0.3_comfyui_bf16.safetensors"),
+    change("495", "lora_name", "Anime2Real _Alpha.safetensors"),
+  ];
+  for (const item of incompatible) f.info[graph[item.nodeId].class_type].input.required[item.input][0].push(item.value);
+  const valid = change("480", "unet_name", `installed/${graph["480"].inputs.unet_name}`);
+  f.info.UNETLoader.input.required.unet_name[0].push(valid.value);
+  assert.equal((await f.models(LOCAL6, { overrides: [valid] })).status, 200);
+  const storePath = path.join(f.dataDir, "workflow-model-overrides.json");
+  const before = await fsp.readFile(storePath, "utf8");
+  const fields = (await f.models(LOCAL6)).data.fields;
+  for (const item of incompatible) {
+    const field = fields.find((field) => field.nodeId === item.nodeId && field.input === item.input);
+    assert.equal(field.options.includes(item.value), false);
+    assert.ok(field.rejectedOptions.some((option) => option.value === item.value));
+    const restore = item.nodeId === "480" ? change("481", "clip_name", null) : change("480", "unet_name", null);
+    const response = await f.models(LOCAL6, { overrides: [restore, item] });
+    assert.equal(response.status, 409, JSON.stringify(response.data));
+    assert.equal(response.data.error.code, "incompatible_workflow_model");
+    assert.equal(await fsp.readFile(storePath, "utf8"), before);
+  }
+  for (const item of [change("495", "strength_model", "0"), change("485", "cfg", "2"), change("497", "sigmas", "1,0")]) {
+    assert.equal((await f.models(LOCAL6, { overrides: [item] })).status, 400);
+  }
+  assert.equal(await fsp.readFile(storePath, "utf8"), before);
+  assert.deepEqual(f.gateway.registry.resolve(ANIME_TO_REAL).workflow, f.graphs.get(ANIME_TO_REAL));
+  await f.assertTemplatesUnchanged();
+});
+
+test("本地6步错误持久化配置不被擅改但启动扫描和提交前拦截，白名单不放开相似ID", async (t) => {
+  const f = await fixture(t);
+  const graph = f.graphs.get(LOCAL6);
+  for (const item of [
+    change("480", "unet_name", "qwen_image_2.1_turbo_int8_convrot.safetensors"),
+    change("495", "lora_name", "Qwen-Image-2.1-viggle-turbo-4step-lora.safetensors"),
+  ]) {
+    const store = createWorkflowModelOverrideStore({ dataDir: f.dataDir });
+    await store.load();
+    await store.update(LOCAL6, { reset: true, overrides: [{ ...item, classType: graph[item.nodeId].class_type }] });
+    const persisted = await fsp.readFile(path.join(f.dataDir, "workflow-model-overrides.json"), "utf8");
+    await f.restart();
+    await f.gateway.setup.scan();
+    assert.equal(f.gateway.setup.isAvailable(LOCAL6), false);
+    assert.ok(f.gateway.setup.workflowStatus(LOCAL6).problems.some((problem) => problem.type === "compatibility"));
+    const field = (await f.models(LOCAL6)).data.fields.find((field) => field.nodeId === item.nodeId);
+    assert.equal(field.value, item.value);
+    assert.equal(field.available, false);
+    assert.match(field.compatibilityError, /本地6步版/);
+    await assert.rejects(runWorkflow({
+      entry: f.gateway.registry.resolve(LOCAL6),
+      context: buildContext({ prompt: "转换真实摄影", uploadedImages: [{ name: "anime.png" }] }),
+      comfy: { submit: async () => assert.fail("错误组合不能提交") },
+    }), { code: "incompatible_workflow_model" });
+    assert.equal(await fsp.readFile(path.join(f.dataDir, "workflow-model-overrides.json"), "utf8"), persisted);
+  }
+  const store = createWorkflowModelOverrideStore({ dataDir: f.dataDir });
+  await store.update(`${LOCAL6}-copy`, { overrides: [{ ...change("480", "unet_name", "installed/qwen_image_2.1_bf16.safetensors"), classType: "UNETLoader" }] });
+  const restarted = createWorkflowModelOverrideStore({ dataDir: f.dataDir });
+  await restarted.load();
+  assert.deepEqual(restarted.apply(`${LOCAL6}-copy`, graph), graph);
+  assert.deepEqual(f.gateway.registry.resolve(ANIME_TO_REAL).workflow, f.graphs.get(ANIME_TO_REAL));
+  await f.assertTemplatesUnchanged();
+});
 
 test("Qwen2511 排除2.1主模型与H3编码器且保存前拒绝跨架构配置", async (t) => {
   const f = await fixture(t);
@@ -416,8 +722,11 @@ test("H3 显式配置只改指定 input，strict resolver 不借用同类其他�
 test("registry 强制刷新等待在途加载，模板原图和显式有效图分离", async (t) => {
   const f = await fixture(t);
   let selected = "first.safetensors";
-  const registry = createRegistry({ dir: f.workflowDir, workflowOverride: (_id, workflow) => {
+  const appliedIds = new Set();
+  const registry = createRegistry({ dir: f.workflowDir, workflowOverride: (id, workflow) => {
+    appliedIds.add(id);
     if (workflow["98"]) workflow["98"].inputs.unet_name = selected;
+    if (workflow["480"]) workflow["480"].inputs.unet_name = selected;
     return workflow;
   } });
   const pending = registry.load();
@@ -426,5 +735,13 @@ test("registry 强制刷新等待在途加载，模板原图和显式有效图�
   await pending;
   assert.equal(registry.resolve(KREA).workflow["98"].inputs.unet_name, selected);
   assert.equal(registry.resolve(KREA).templateWorkflow["98"].inputs.unet_name, f.graphs.get(KREA)["98"].inputs.unet_name);
+  assert.equal(registry.resolve(ANIME_TO_REAL).workflow["480"].inputs.unet_name, selected);
+  assert.deepEqual(registry.resolve(ANIME_TO_REAL).templateWorkflow, f.graphs.get(ANIME_TO_REAL));
+  assert.deepEqual([...appliedIds].sort(), [...CREATION_WORKFLOWS.map((entry) => entry.id), ANIME_TO_REAL, LOCAL6].sort());
+  assert.equal(registry.resolve(LOCAL6).workflow["480"].inputs.unet_name, selected);
+  assert.deepEqual(registry.resolve(LOCAL6).templateWorkflow, f.graphs.get(LOCAL6));
+  assert.deepEqual(registry.resolve(`${LOCAL6}-copy`).workflow, f.graphs.get(LOCAL6));
+  assert.deepEqual(registry.resolve("creation-image-unknown").workflow, f.graphs.get(KREA));
+  assert.deepEqual(registry.resolve(`${ANIME_TO_REAL}-copy`).workflow, f.graphs.get(ANIME_TO_REAL));
   assert.deepEqual(registry.resolve("image-regular").workflow, f.graphs.get(KREA));
 });

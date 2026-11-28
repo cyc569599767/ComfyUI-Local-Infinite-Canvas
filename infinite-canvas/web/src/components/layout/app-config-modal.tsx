@@ -11,6 +11,7 @@ import { videoResolutionOptions } from "@/components/video-settings-panel";
 import { ChannelEditorDrawer } from "@/components/layout/channel-editor-drawer";
 import { ConfigDirectories } from "@/components/layout/config-directories";
 import { ConfigLocalProxy } from "@/components/layout/config-local-proxy";
+import { ConfigLocalLlm } from "@/components/layout/config-local-llm";
 import { ConfigPromptSources } from "@/components/layout/config-prompt-sources";
 import { ConfigLocalStorage } from "@/components/layout/config-local-storage";
 import { ResourceCenterPanel } from "@/components/layout/resource-center-panel";
@@ -64,6 +65,7 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
     const { message, modal } = App.useApp();
     const { i18n, t } = useTranslation();
     const configInputRef = useRef<HTMLInputElement>(null);
+    const [exportingConfig, setExportingConfig] = useState(false);
     const [activeTab, setActiveTab] = useState<ConfigTabKey>(initialTab);
     const [editingChannelId, setEditingChannelId] = useState("");
     const [cloudApiEditorOpen, setCloudApiEditorOpen] = useState(false);
@@ -173,6 +175,17 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
         if (!ready) return;
         message.success(t(shouldPromptContinue ? "config.savedContinue" : "config.saved"));
         clearPromptContinue();
+    };
+
+    const downloadConfigFile = async () => {
+        setExportingConfig(true);
+        try {
+            await exportAppConfig();
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : t("config.exportFailed"));
+        } finally {
+            setExportingConfig(false);
+        }
     };
 
     const loadConfigFile = async (file: File) => {
@@ -366,14 +379,14 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
                         <Button icon={<Upload className="size-4" />} onClick={() => configInputRef.current?.click()}>
                             {t("config.import")}
                         </Button>
-                        <Button icon={<Download className="size-4" />} onClick={exportAppConfig}>
+                        <Button icon={<Download className="size-4" />} loading={exportingConfig} onClick={() => void downloadConfigFile()}>
                             {t("config.export")}
                         </Button>
                         <input ref={configInputRef} type="file" accept="application/json,.json" className="hidden" onChange={(event) => event.target.files?.[0] && void loadConfigFile(event.target.files[0])} />
                     </div>
                 </div>
             ) : (
-                <div className="border-b border-stone-200 pb-3 text-xs text-stone-500 dark:border-stone-800">配置只保存在本机浏览器。</div>
+                <div className="border-b border-stone-200 pb-3 text-xs text-stone-500 dark:border-stone-800">{t("config.storageHint")}</div>
             )}
             <Tabs
                 activeKey={activeTab}
@@ -471,6 +484,11 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
                                 <div className="mt-3 text-xs text-stone-500">{t("config.cloudApi.hint")}</div>
                             </div>
                         ),
+                    },
+                    {
+                        key: "local-llm",
+                        label: t("config.tabs.localLlm"),
+                        children: <ConfigLocalLlm />,
                     },
                     {
                         key: "local-proxy",

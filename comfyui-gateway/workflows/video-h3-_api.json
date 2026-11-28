@@ -1,0 +1,434 @@
+{
+  "121": {
+    "inputs": {
+      "samples": [
+        "125",
+        0
+      ],
+      "vae": [
+        "235",
+        0
+      ]
+    },
+    "class_type": "VAEDecodeAudio",
+    "_meta": {
+      "title": "VAE Decode Audio",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "122": {
+    "inputs": {
+      "samples": [
+        "125",
+        0
+      ],
+      "vae": [
+        "234",
+        0
+      ]
+    },
+    "class_type": "VAEDecode",
+    "_meta": {
+      "title": "VAE Decode",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "123": {
+    "inputs": {
+      "sampler_name": "er_sde"
+    },
+    "class_type": "KSamplerSelect",
+    "_meta": {
+      "title": "KSamplerSelect",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "125": {
+    "inputs": {
+      "noise": [
+        "129",
+        0
+      ],
+      "guider": [
+        "126",
+        0
+      ],
+      "sampler": [
+        "123",
+        0
+      ],
+      "sigmas": [
+        "255",
+        0
+      ],
+      "latent_image": [
+        "136",
+        1
+      ]
+    },
+    "class_type": "SamplerCustomAdvanced",
+    "_meta": {
+      "title": "SamplerCustomAdvanced",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "126": {
+    "inputs": {
+      "model": [
+        "150",
+        0
+      ],
+      "conditioning": [
+        "136",
+        0
+      ]
+    },
+    "class_type": "BasicGuider",
+    "_meta": {
+      "title": "Basic Guider",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "127": {
+    "inputs": {
+      "unet_name": "Cobijada_H3_Hybrid_Uncensored_pruned_hybrid_int8_convrot_pruned.safetensors",
+      "weight_dtype": "default"
+    },
+    "class_type": "UNETLoader",
+    "_meta": {
+      "title": "Load Diffusion Model",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "129": {
+    "inputs": {
+      "noise_seed": 303
+    },
+    "class_type": "RandomNoise",
+    "_meta": {
+      "title": "RandomNoise",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "136": {
+    "inputs": {
+      "prompt": [
+        "238",
+        0
+      ],
+      "width": [
+        "228",
+        0
+      ],
+      "height": [
+        "228",
+        1
+      ],
+      "length": [
+        "224",
+        1
+      ],
+      "ref_image_size": "match",
+      "clip": [
+        "232",
+        0
+      ],
+      "vae": [
+        "234",
+        0
+      ],
+      "audio_vae": [
+        "235",
+        0
+      ],
+      "ref_images.ref_image_0": [
+        "199",
+        0
+      ],
+      "ref_images.ref_image_1": [
+        "188",
+        0
+      ],
+      "ref_images.ref_image_2": [
+        "189",
+        0
+      ],
+      "ref_images.ref_image_3": [
+        "190",
+        0
+      ]
+    },
+    "class_type": "MiniMaxH3ReferenceToVideo",
+    "_meta": {
+      "title": "MiniMax H3 Reference to Video",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "148": {
+    "inputs": {
+      "frame_rate": 24,
+      "loop_count": 0,
+      "filename_prefix": "AnimateDiff",
+      "format": "video/h264-mp4",
+      "pix_fmt": "yuv420p",
+      "crf": 19,
+      "save_metadata": true,
+      "trim_to_audio": false,
+      "pingpong": false,
+      "save_output": true,
+      "no_preview": false,
+      "images": [
+        "122",
+        0
+      ],
+      "audio": [
+        "121",
+        0
+      ]
+    },
+    "class_type": "VHS_VideoCombine",
+    "_meta": {
+      "title": "Video Combine 🎥🅥🅗🅢",
+      "cnr_id": "comfyui-videohelpersuite",
+      "ver": "4ee72c065db22c9d96c2427954dc69e7b908444b"
+    }
+  },
+  "150": {
+    "inputs": {
+      "max_resolution": 1024,
+      "jpeg_quality": 80,
+      "suppress_default_preview": true,
+      "preview_frames": 48,
+      "preview_fps": 8,
+      "tiny_vae": "taeh3.safetensors",
+      "model": [
+        "165",
+        0
+      ]
+    },
+    "class_type": "ModelPreviewOverrideKJ",
+    "_meta": {
+      "title": "Model Preview Override KJ",
+      "cnr_id": "comfyui-kjnodes",
+      "ver": "3f20054214fec9f9234fd3841ae6f1e4287948f6"
+    }
+  },
+  "156": {
+    "inputs": {
+      "attention": "comfy kitchen attention",
+      "model": [
+        "127",
+        0
+      ]
+    },
+    "class_type": "ModelAttentionBackend",
+    "_meta": {
+      "title": "ModelAttentionBackend",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "165": {
+    "inputs": {
+      "selection": "sol-attn",
+      "selection.tau": 1.3,
+      "start_percent": 0.2,
+      "end_percent": 1,
+      "dense_blocks": "",
+      "min_tokens": 12288,
+      "extra_tokens": 256,
+      "sink_conditioning": "exact_kv_and_rows",
+      "verbose": true,
+      "model": [
+        "156",
+        0
+      ]
+    },
+    "class_type": "BlockSparseAttention",
+    "_meta": {
+      "title": "Model Sparse Attention",
+      "cnr_id": "comfy-core",
+      "ver": "0.37.0"
+    }
+  },
+  "186": {
+    "inputs": {},
+    "class_type": "忽略多组孤海",
+    "_meta": {
+      "title": "忽略多组 孤海"
+    }
+  },
+  "187": {
+    "inputs": {},
+    "class_type": "忽略多组孤海",
+    "_meta": {
+      "title": "忽略多组 孤海"
+    }
+  },
+  "188": {
+    "inputs": {
+      "image": "abfaf9c8504ac8e3ecf8255ad4d273f28ad92cfad1dd2ba56769608eeeeec246.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "189": {
+    "inputs": {
+      "image": "2354ec6bc5110826e9cc64212753ccce16a46a773a0206af0a870ca7e5eb4d13.jpg"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "190": {
+    "inputs": {
+      "image": "dd62543d019dc3b5af53434c79808eec8025dd5c7d013a33ed8737290c429d2f.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "199": {
+    "inputs": {
+      "image": "c6e4d4dc4fda5a2da313e0cdd3afb8a655a55e8515747f36df7bf1086b53d3cf.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "200": {
+    "inputs": {},
+    "class_type": "忽略多组孤海",
+    "_meta": {
+      "title": "忽略多组 孤海"
+    }
+  },
+  "224": {
+    "inputs": {
+      "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+      "values.a": [
+        "227",
+        0
+      ]
+    },
+    "class_type": "ComfyMathExpression",
+    "_meta": {
+      "title": "Math Expression",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "227": {
+    "inputs": {
+      "value": 12
+    },
+    "class_type": "PrimitiveFloat",
+    "_meta": {
+      "title": "视频时长（秒）",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "228": {
+    "inputs": {
+      "aspect_ratio": "16:9 (Widescreen)",
+      "megapixels": 1.5,
+      "multiple": 32
+    },
+    "class_type": "ResolutionSelector",
+    "_meta": {
+      "title": "Resolution Selector",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "232": {
+    "inputs": {
+      "clip_name": "qwen3vl_32b_minimax_h3_ultra_uncensored_heretic_int8_convrot.safetensors",
+      "type": "minimax",
+      "device": "default"
+    },
+    "class_type": "CLIPLoader",
+    "_meta": {
+      "title": "Load CLIP",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "234": {
+    "inputs": {
+      "vae_name": "minimax_h3_video_vae_fp16.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "235": {
+    "inputs": {
+      "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+    },
+    "class_type": "VAELoader",
+    "_meta": {
+      "title": "Load VAE",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.1"
+    }
+  },
+  "238": {
+    "inputs": {
+      "value": "整体基调：\n热血动漫爆发感融合东方玄幻封印大片质感，写实CG渲染，HDR光追，真实物理，风暴黑云天光，体积光烟尘，电影景深，动态运动模糊，节奏蓄-冲-爆-收，缓急相济，全程无字幕、无水印。\n\n角色绑定图1：严格依照参考图造型，橙红长卷发少女，侧边橙花发饰带金属logo，白色华丽长裙搭配黑色束腰、橙花刺绣点缀、白流苏耳饰、白色系带高跟靴；人物造型、发饰、服装结构、配色、长度、只强化意境与神态：外表神圣庄严，低机位仰拍形成审判官般的神圣压迫感，圣洁金光从上方与身后照亮轮廓，姿态端正高傲；内在邪恶通过冷硬眼神、极轻嘲弄笑意、缓慢残忍的结印与收印动作体现，像在欣赏猎物挣扎。结印、施法、收势全程带着居高临下的戏谑残忍，恶意直白写在脸上。背后浮现圣光特效，白金神圣光环、神圣几何符文与伪代码电路纹融合，形成巨大圆形圣印，光环中清楚浮现巨大神圣的字样【CLAUDE】，庄严而诡异。肩后、手臂、裙摆边缘有白金圣焰与洁净白光轮廓光；邪恶感由嘲讽狞笑、冷漠俯视、缓慢收印和对猎物的压迫关系体现。表演基调：神圣、庄严、冷酷、嘲弄、居高临下、强势压迫感。\n\n封印大招绑定图2：金色旧黄符纸，中心鲜红大字【封！】，环绕螺旋金色流光、星点光斑与朱砂咒纹，符纸边缘破损做旧。符箓被黑魔气侵染，金符边缘浮现暗红魔纹，圣光与神秘符纹交织，但中心【封！】字保持鲜红醒目。\n\n熊猫绑定图3：国风熊猫，固定外形，原本慵懒躺竹躺椅，木屋灯笼背景，手边桌放键盘纸笔、手持酒瓶，本次为封印目标。封印命中后增加受伤反馈：毛发焦乱、胸口符印灼烧黑痕、身体多处灰尘擦伤、额头冷汗、眼神恐惧、身体颤抖蜷缩，整体狼狈不堪、卑微弱小、忐忑不安。\n\n冲击帧绑定图4【严格遵守Impact Frame规则】：封印命中顶点0.15s静态定格，非爆炸动画；中心纯白爆闪光核，外圈红黑尖刺撕裂笔触、红墨泼溅，高反差荷兰角构图；左侧女主粗黑剪影，熊猫剪影在爆点中心，符箓剪影贴熊猫胸口，特效不遮挡剪影；和前后写实CG画风强反差，闪完切回写实。\n\n场景：古风木屋庭院，黑云压顶，狂风扬尘，空中飘散零星小符纸；背景保留中式竹躺椅、木灯笼、木桌、键盘纸笔与酒瓶陈设。庭院正后方木屋横梁悬挂一块旧木牌匾，深棕木纹、边缘带有风化裂纹，牌匾上是暗铜色书法字【吃猪圣地】，牌匾属于场景固定建筑构件，不漂浮、不遮挡角色与特效；女主开大区域叠加黑红魔焰与低频空间扭曲；熊猫周围增加被封印压制后的焦痕、尘土、擦伤与破碎符纸。\n\n---\n\n## 镜头1｜0.0–1.8s｜低机位仰拍蓄能\n低机位微侧仰拍女主，女主身体微微前倾俯视，身上圣光涌动，发丝裙摆被涌动的圣光扬起，形成强势轮廓，背景上方可见【吃猪圣地】木牌匾。\n- 0.0–0.5s：女主双手抬至胸前，指尖溢出金色流光，镜头微震颤，背景灯笼摇晃。\n- 0.5–1.0s：双臂拉开结印，金光缠手臂，圣光从肩部与袖口缓慢升起，像金色流光贴着皮肤和衣料流动；镜头小幅上摇，放大居高临下气场。\n- 1.0–1.4s：能量积蓄至顶点，女主眼神由冷冽转为邪恶，双眼逐渐亮起神芒；镜头快速推近面部，保持低仰角度。\n- 1.4–1.55s：硬切微侧面部特写，低角度仰拍，发饰logo仍清晰对焦，背景被圣光与金色符阵虚化成扭曲光斑，停留极短。\n- 1.55–1.8s【发动切镜点】：女主单掌向前下压推出封印法术，黑魔气与金色符阵同时爆发，爆发瞬间硬切，转入符箓突进视角，女主出画。\n\n---\n\n## 镜头2｜1.8–3.8s｜魔化金符高速突进扑向熊猫\n除冲击帧外，全程无女主入画，远景木屋牌匾【吃猪圣地】隐约可见。\n- 1.8–2.4s：镜头冲入黑魔之气包裹的金色符阵，暗红魔纹沿符纸表面游走，流光环绕，小符掠镜，背景飞速后拉，镜头低频震动。\n- 2.4–3.1s：魔化符箓穿行庭院，轨迹微起伏，熊猫入镜，仍持酒瓶毫无防备；镜头逐渐转为轻微俯视，熊猫在画面中占比缩小。\n- 3.1–3.6s：符箓直线逼近熊猫胸口，【封！】字样被黑红光焰勾边，越来越亮，抵达命中临界点。\n- 3.6–3.75s【冲击帧，0.15s静态定格】：命中瞬间定格，中心纯白爆闪光核，外圈红黑尖刺撕裂笔触，红墨泼溅纹理，高反差荷兰角构图；左侧女主粗黑剪影，熊猫粗黑剪影压在中心爆点，封印符箓剪影贴在熊猫胸口，特效不遮挡剪影，结束立刻切回写实CG。\n\n---\n\n## 镜头3｜3.75–7.0s｜符文猛然收缩缠绕捆绑熊猫，女主俯视收势\n背景木屋横梁上【吃猪圣地】牌匾稳定在中景后方。\n- 3.75–4.4s：主符贴紧熊猫胸口，【封！】亮起，金色符文锁链和漫天符纸不向外爆开，而是猛然向内收紧，顺着躯体缠绕包裹；高机位俯拍熊猫，熊猫受惊坐起，酒瓶脱手，身体下意识蜷缩。\n- 4.4–5.4s：女主重新入画，处在画面上方区域，低仰机位凸显高大强势；肩后魔焰涌动，像审判者俯视猎物；下方熊猫被持续收紧的符文锁链与漫天符纸层层捆住，朱砂咒纹顺着锁链爬满周身。\n- 5.4–7.0s：镜头抖动后缓慢拉远，形成强烈体量对比，女主立于涌动的圣光之中从容掌控，熊猫被困躺椅，渺小无助；女主缓缓收印，涌动的圣光逐渐收敛，光效变暗，狂风渐平息。\n\n---\n\n## 镜头4｜7.0–11.0s｜全身符文捆绑熊猫求饶\n镜头3结束硬切，高机位俯拍熊猫全身，女主全程不入画，远处背景隐约可见【吃猪圣地】牌匾轮廓。\n- 7.0–7.6s：熊猫全身被金色符文锁链与漫天符纸紧紧捆缚，锁链持续保持收紧张力，胸口主符忽明忽暗，身体缩起，毛发焦乱，脸上带灰，额头冒汗，面露痛苦怯懦，无力挣脱。\n- 7.6–9.2s：熊猫抬头望向画面外女主方向，颤抖卑微地大喊：“克劳德大人！手下留情，您开个价！token我加价买！”口型严格匹配台词。\n- 9.2–10.1s：台词结束，熊猫急促喘息，眼神躲闪，胸口符箓明暗闪烁，周身符文锁链依旧牢牢束缚。\n- 10.1–11.0s：镜头慢推至熊猫，微侧俯视，表现其狼狈、恐惧、讨好的姿态，以熊猫的弱小求饶状态收尾。\n\n---\n\n## 音效设计\n- 0.0–0.5s：风声、流光滋滋声、衣料气流声，加入极低频魔焰轰鸣\n- 0.5–1.0s：符纸沙沙声、金光嗡鸣、黑魔之气低沉嘶鸣，音量抬升\n- 1.0–1.4s：符阵共振、魔瞳觉醒低频闷响，声音悬住\n- 1.4–1.55s：音效收紧，加入魔瞳启动的尖锐低频脉冲\n- 1.55–1.8s：黑魔之气与封印爆发重嗡鸣，同步硬切\n- 1.8–2.4s：破空呼啸、流光风声、魔焰嘶鸣\n- 2.4–3.1s：符纸穿行呼啸、环境震动音叠加\n- 3.1–3.6s：熊猫喝酒轻响、封印共振，音量拉满前蓄力\n- 3.6–3.75s【音效峰值】：重击闷响、短暂消音、束缚锁合音\n- 3.75–4.4s：符文锁链收紧锁死嗡鸣、符纸缠绕摩擦声、熊猫惊呼、酒瓶落地声\n- 4.4–5.4s：锁链绷紧震颤声、符纸摩擦声\n- 5.4–7.0s：魔焰声逐渐收敛，只剩微风与锁链低沉震颤声\n- 7.0–7.6s：低频锁核震颤音，压低，突出熊猫紧张颤抖的呼吸声\n- 7.6–9.2s：清晰颤抖人声为主，背景音效退让\n- 9.2–10.1s：急促喘息声、锁链持续低鸣\n- 10.1–11.0s：风声嗡鸣持续减弱，趋近静默"
+    },
+    "class_type": "PrimitiveStringMultiline",
+    "_meta": {
+      "title": "Input Text (Prompt)",
+      "cnr_id": "comfy-core",
+      "ver": "0.33.0"
+    }
+  },
+  "255": {
+    "inputs": {
+      "sigmas": "1, 0.992, 0.99, 0.975, 0.95, 0.91, 0.85, 0.76, 0.64, 0.5, 0.36, 0.24, 0.14, 0.07, 0.02, 0"
+    },
+    "class_type": "ManualSigmas",
+    "_meta": {
+      "title": "15步手动拟合增强版·吃猪侠",
+      "cnr_id": "comfy-core",
+      "ver": "0.34.0"
+    }
+  },
+  "260": {
+    "inputs": {
+      "image": "0d5e553561dd6206e7e530a09f6d6f8e60c2c5c6fc76256e99efebcaf396cb01.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "Load Image",
+      "cnr_id": "comfy-core",
+      "ver": "0.30.0"
+    }
+  }
+}

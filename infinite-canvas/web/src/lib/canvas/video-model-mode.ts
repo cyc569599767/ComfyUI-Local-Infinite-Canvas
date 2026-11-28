@@ -27,7 +27,7 @@ export function baseVideoWorkflowId(workflowId: string) {
 export function resolveVideoWorkflowMode(config: AiConfig, model: string, mode: string) {
     const id = baseVideoWorkflowId(videoWorkflowId(config, model));
     if (id === "creation-video-h3-768" || id === "creation-video-h3-1080") return "reference";
-    if (id === "video-h3-ref2va" || id === "video-h3-character-swap") return "reference";
+    if (id === "video-h3-ref2va" || id === "video-h3-character-swap" || id === "video-h3-pika-lipsync") return "reference";
     if (id === "video-h3-frames") return "frames";
     if (id === "video-h3-t2v") return "text";
     return mode;
@@ -45,6 +45,7 @@ export function videoModelModePatch(config: AiConfig, model: string): Partial<No
     const workflowId = baseVideoWorkflowId(videoWorkflowId(config, model));
     if (workflowId === "video-h3-ref2va") return { model, videoMode: "reference" };
     if (workflowId === "video-h3-character-swap") return { model, videoMode: "reference" };
+    if (workflowId === "video-h3-pika-lipsync") return { model, videoMode: "reference" };
     if (workflowId === "video-h3-frames") return { model, videoMode: "frames" };
     if (workflowId === "video-h3-fast") return { model, videoMode: "frames" };
     if (workflowId === "video-h3-t2v") return { model, videoMode: "text" };

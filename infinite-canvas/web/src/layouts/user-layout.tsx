@@ -6,14 +6,15 @@ import { AppSidebar } from "@/components/layout/app-sidebar";
 import { AppTopNav } from "@/components/layout/app-top-nav";
 
 /**
- * 侧栏只服务「工作台」这条主线：首页、画布库、画布编辑器、白模预演、资产页。
- * 生图 / 视频 / 提示词库 / 配置仍走顶栏，避免两条导航同时列同一批入口。
+ * 主菜单覆盖首页、项目与工作台子页；进入生图/视频/提示词库也不能卸载侧栏。
+ * 配置页保留既有顶栏布局，旧页面地址继续可用。
  */
-const SIDEBAR_ROUTE = /^\/$|^\/canvas(\/|$)|^\/truman(\/|$)|^\/assets(\/|$)/;
+const SIDEBAR_ROUTE = /^\/$|^\/canvas(\/|$)|^\/truman(\/|$)|^\/assets(\/|$)|^\/drama(\/|$)|^\/voice-workshop(\/|$)|^\/image-workshop(\/|$)|^\/(image|video|prompts)(\/|$)/;
 
 export default function UserLayout({ children }: { children: ReactNode }) {
     const { pathname } = useLocation();
     const withSidebar = SIDEBAR_ROUTE.test(pathname);
+    const isCanvasEditor = /^\/canvas\/[^/]+\/?$/.test(pathname);
 
     return (
         <div className="flex h-dvh overflow-hidden bg-background text-foreground">
@@ -23,7 +24,7 @@ export default function UserLayout({ children }: { children: ReactNode }) {
                 <AppTopNav />
                 <div className="min-h-0 flex-1 overflow-hidden">{children}</div>
             </div>
-            <AgentPet />
+            <AgentPet showLauncher={!isCanvasEditor} />
         </div>
     );
 }

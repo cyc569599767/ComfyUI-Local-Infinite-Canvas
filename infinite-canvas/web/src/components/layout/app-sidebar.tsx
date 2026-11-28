@@ -1,27 +1,43 @@
 import { useEffect, useState } from "react";
-import { Boxes, Image as ImageIcon, LayoutGrid, Maximize2, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { AudioLines, BookOpen, Boxes, ChevronDown, Clapperboard, Image as ImageIcon, LayoutGrid, Maximize2, Music2, PanelLeftClose, PanelLeftOpen, PanelsTopLeft, UserRound } from "lucide-react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 
 import { UserStatusActions } from "@/components/layout/user-status-actions";
-import { LOCAL_ONLY } from "@/constant/app-mode";
-import { navigationTools } from "@/constant/navigation-tools";
+import { isWorkbenchPath, sidebarGroupForPath, toggleSidebarGroup, workbenchTools, type SidebarGroup } from "@/constant/navigation-tools";
+import { readLastCanvas, resolveCanvasMenuPath } from "@/lib/canvas/last-canvas";
 import { cn } from "@/lib/utils";
+import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { useEffectiveConfig } from "@/stores/use-config-store";
+import { resolveDramaMenuPath } from "@/lib/drama/navigation";
+import { readLastTrumanScene, resolveTrumanMenuPath } from "@/lib/truman/last-scene";
+import { useTrumanStore } from "@/stores/use-truman-store";
 
 type SidebarItem = { to: string; labelKey: string; icon: typeof LayoutGrid };
 
-/** 主入口。顺序固定：首页 → 我的画布 → 白模预演 → 我的资产。 */
+type SidebarGroupItem = SidebarItem;
+
+const IMAGE_WORKSHOP_ITEMS: SidebarGroupItem[] = [{ to: "/image-workshop/anime-to-real", labelKey: "navigation.animeToReal", icon: ImageIcon }];
+
+const VOICE_WORKSHOP_ITEMS: SidebarGroupItem[] = [
+    { to: "/voice-workshop/song-creation", labelKey: "navigation.songCreation", icon: Music2 },
+    { to: "/voice-workshop/voice-design", labelKey: "navigation.voiceDesign", icon: AudioLines },
+    { to: "/voice-workshop/digital-human", labelKey: "navigation.digitalHuman", icon: UserRound },
+    { to: "/voice-workshop/lip-sync", labelKey: "navigation.lipSync", icon: Clapperboard },
+];
+
+/** 主入口。提示词库独立放在我的资产上方，工作台保留生图 / 视频。 */
 const PRIMARY_ITEMS: SidebarItem[] = [
     { to: "/", labelKey: "home.sections.home", icon: LayoutGrid },
     { to: "/canvas", labelKey: "home.sections.canvas", icon: Maximize2 },
+    { to: "/drama", labelKey: "home.sections.drama", icon: Clapperboard },
     { to: "/truman", labelKey: "home.sections.truman", icon: Boxes },
+    { to: "/prompts", labelKey: "navigation.prompts", icon: BookOpen },
     { to: "/assets", labelKey: "home.sections.assets", icon: ImageIcon },
 ];
 
-/** 顶栏已隐藏，云端模式下的生图 / 视频 / 提示词库入口补在侧栏，否则无处可进。 */
-const TOOL_ITEMS: SidebarItem[] = LOCAL_ONLY
-    ? []
-    : navigationTools.filter((tool) => ["image", "video", "prompts"].includes(tool.slug)).map((tool) => ({ to: `/${tool.slug}`, labelKey: `navigation.${tool.slug}`, icon: tool.icon }));
+/** 独立功能保留，统一归入工作台子菜单；本地与完整模式一致。 */
+const TOOL_ITEMS: SidebarItem[] = workbenchTools.map((tool) => ({ to: `/${tool.slug}`, labelKey: `navigation.${tool.slug}`, icon: tool.icon }));
 
 /**
  * 判断当前路由属于哪一项。
@@ -32,7 +48,9 @@ const TOOL_ITEMS: SidebarItem[] = LOCAL_ONLY
  */
 function activeItemOf(pathname: string, section: string | null) {
     if (pathname.startsWith("/canvas")) return "/canvas";
+    if (pathname.startsWith("/drama")) return "/drama";
     if (pathname.startsWith("/truman")) return "/truman";
+    if (pathname.startsWith("/voice-workshop")) return "/voice-workshop";
     if (pathname.startsWith("/assets")) return "/assets";
     if (pathname === "/") return section === "canvas" || section === "assets" ? `/${section}` : "/";
     return pathname;
@@ -47,14 +65,43 @@ function activeItemOf(pathname: string, section: string | null) {
  */
 export function AppSidebar() {
     const { t } = useTranslation();
-    const navigate = useNavigate();
     const { pathname, search } = useLocation();
     const [collapsed, setCollapsed] = useState(false);
+    const workbenchActive = isWorkbenchPath(pathname);
+    const [openGroup, setOpenGroup] = useState<SidebarGroup | null>(() => sidebarGroupForPath(pathname));
+    const workbenchOpen = openGroup === "workbench";
+    const imageWorkshopOpen = openGroup === "image-workshop";
+    const voiceWorkshopOpen = openGroup === "voice-workshop";
+    const imageWorkshopActive = pathname.startsWith("/image-workshop/");
+    const toggleGroup = (group: SidebarGroup) => setOpenGroup((current) => toggleSidebarGroup(current, group));
+    useEffect(() => {
+        const routeGroup = sidebarGroupForPath(pathname);
+        if (routeGroup) setOpenGroup(routeGroup);
+    }, [pathname]);
     const active = activeItemOf(pathname, new URLSearchParams(search).get("section"));
-    // AppTopNav 在首页隐藏（入口都在侧栏），所以首页底部这排图标是唯一入口，必须保留。
-    // 画布编辑器里 CanvasTopBar 自带一整套同样的操作，再来一份就是同一行图标出现两次。
-    // 白模预演也自带顶栏那排（返回、导出、比例），同样跳过。
-    const showFooterActions = !/^\/canvas\/[^/]+/.test(pathname) && !pathname.startsWith("/truman");
+    const voiceWorkshopActive = active === "/voice-workshop" || active.startsWith("/voice-workshop/");
+    const config = useEffectiveConfig();
+    const dramaDestination = resolveDramaMenuPath({ dramaActive: active === "/drama", baseUrl: config.baseUrl });
+    const trumanDestination = useTrumanStore((state) =>
+        resolveTrumanMenuPath({
+            trumanActive: active === "/truman",
+            hydrated: state.hydrated,
+            lastId: readLastTrumanScene(),
+            sceneIds: state.scenes.map((scene) => scene.id),
+        }),
+    );
+    // 路由切换时重新读取最后打开记录，hydration / 删除项目时同步更新目标。
+    // selector 只返回地址字符串，拖动节点等项目内容更新不会重渲染整条侧栏。
+    const canvasDestination = useCanvasStore((state) =>
+        resolveCanvasMenuPath({
+            canvasActive: active === "/canvas",
+            hydrated: state.hydrated,
+            lastId: readLastCanvas(),
+            projectIds: state.projects.map((project) => project.id),
+        }),
+    );
+    // 底部操作固定贴在侧栏底部；不因页面路由重复渲染或消失。
+    const showFooterActions = true;
 
     // 窗口窄到放不下 240px 时自动收起，避免内容区被挤到无法操作。
     useEffect(() => {
@@ -108,23 +155,112 @@ export function AppSidebar() {
 
             <nav className="flex flex-col gap-1" aria-label={t("home.sidebarLabel")}>
                 {PRIMARY_ITEMS.map((item) => (
-                    <SidebarLink key={item.to} item={item} collapsed={collapsed} active={active === item.to} label={t(item.labelKey)} />
+                    <SidebarLink
+                        key={item.to}
+                        item={item}
+                        destination={item.to === "/canvas" ? canvasDestination : item.to === "/drama" ? dramaDestination : item.to === "/truman" ? trumanDestination : item.to}
+                        collapsed={collapsed}
+                        active={active === item.to}
+                        label={t(item.labelKey)}
+                    />
                 ))}
-                {TOOL_ITEMS.length ? <hr className="my-3 border-0 border-t border-stone-200 dark:border-stone-800" /> : null}
-                {TOOL_ITEMS.map((item) => (
-                    <SidebarLink key={item.to} item={item} collapsed={collapsed} active={active === item.to} label={t(item.labelKey)} />
-                ))}
+                <div className="mt-2 border-t border-stone-200 pt-2 dark:border-stone-800">
+                    <button
+                        type="button"
+                        aria-label={t("navigation.voiceWorkshop")}
+                        title={t("navigation.voiceWorkshop")}
+                        aria-expanded={voiceWorkshopOpen}
+                        aria-controls="voice-workshop-submenu"
+                        onClick={() => toggleGroup("voice-workshop")}
+                        className={cn(
+                            "flex min-h-[42px] w-full cursor-pointer items-center rounded-lg text-sm transition",
+                            collapsed ? "justify-center px-3.5" : "gap-2.5 px-3",
+                            voiceWorkshopActive ? "bg-stone-200/70 font-medium text-stone-950 dark:bg-white/10 dark:text-stone-100" : "text-stone-600 hover:bg-stone-100 dark:text-stone-400 dark:hover:bg-white/5",
+                        )}
+                    >
+                        <AudioLines className="size-[18px] shrink-0" />
+                        {!collapsed ? (
+                            <>
+                                <span className="flex-1 text-left">{t("navigation.voiceWorkshop")}</span>
+                                <ChevronDown className={cn("size-4 transition-transform", !voiceWorkshopOpen && "-rotate-90")} />
+                            </>
+                        ) : null}
+                    </button>
+                    <ul id="voice-workshop-submenu" aria-label={t("navigation.voiceWorkshop")} hidden={!voiceWorkshopOpen} className={cn("mt-1 space-y-1", !collapsed && "ml-5 border-l border-stone-200 pl-2 dark:border-stone-800")}>
+                        {VOICE_WORKSHOP_ITEMS.map((item) => (
+                            <li key={item.to}>
+                                <SidebarLink item={item} collapsed={collapsed} active={pathname === item.to || pathname.startsWith(`${item.to}/`)} label={t(item.labelKey)} />
+                            </li>
+                        ))}
+                    </ul>
+                </div>
+                <div className="mt-2 border-t border-stone-200 pt-2 dark:border-stone-800">
+                    <button
+                        type="button"
+                        aria-label={t("navigation.imageWorkshop")}
+                        title={t("navigation.imageWorkshop")}
+                        aria-expanded={imageWorkshopOpen}
+                        aria-controls="image-workshop-submenu"
+                        onClick={() => toggleGroup("image-workshop")}
+                        className={cn(
+                            "flex min-h-[42px] w-full cursor-pointer items-center rounded-lg text-sm transition",
+                            collapsed ? "justify-center px-3.5" : "gap-2.5 px-3",
+                            imageWorkshopActive ? "bg-stone-200/70 font-medium text-stone-950 dark:bg-white/10 dark:text-stone-100" : "text-stone-600 hover:bg-stone-100 dark:text-stone-400 dark:hover:bg-white/5",
+                        )}
+                    >
+                        <ImageIcon className="size-[18px] shrink-0" />
+                        {!collapsed ? (
+                            <>
+                                <span className="flex-1 text-left">{t("navigation.imageWorkshop")}</span>
+                                <ChevronDown className={cn("size-4 transition-transform", !imageWorkshopOpen && "-rotate-90")} />
+                            </>
+                        ) : null}
+                    </button>
+                    <ul id="image-workshop-submenu" aria-label={t("navigation.imageWorkshop")} hidden={!imageWorkshopOpen} className={cn("mt-1 space-y-1", !collapsed && "ml-5 border-l border-stone-200 pl-2 dark:border-stone-800")}>
+                        {IMAGE_WORKSHOP_ITEMS.map((item) => (
+                            <li key={item.to}>
+                                <SidebarLink item={item} collapsed={collapsed} active={pathname === item.to || pathname.startsWith(`${item.to}/`)} label={t(item.labelKey)} />
+                            </li>
+                        ))}
+                    </ul>
+                </div>
+                <div className="mt-2 border-t border-stone-200 pt-2 dark:border-stone-800">
+                    <button
+                        type="button"
+                        aria-label={t("navigation.workbench")}
+                        title={t("navigation.workbench")}
+                        aria-expanded={workbenchOpen}
+                        aria-controls="workbench-submenu"
+                        onClick={() => toggleGroup("workbench")}
+                        className={cn(
+                            "flex min-h-[42px] w-full cursor-pointer items-center rounded-lg text-sm transition",
+                            collapsed ? "justify-center px-3.5" : "gap-2.5 px-3",
+                            workbenchActive ? "bg-stone-200/70 font-medium text-stone-950 dark:bg-white/10 dark:text-stone-100" : "text-stone-600 hover:bg-stone-100 dark:text-stone-400 dark:hover:bg-white/5",
+                        )}
+                    >
+                        <PanelsTopLeft className="size-[18px] shrink-0" />
+                        {!collapsed ? (
+                            <>
+                                <span className="flex-1 text-left">{t("navigation.workbench")}</span>
+                                <ChevronDown className={cn("size-4 transition-transform", !workbenchOpen && "-rotate-90")} />
+                            </>
+                        ) : null}
+                    </button>
+                    <ul id="workbench-submenu" aria-label={t("navigation.workbench")} hidden={!workbenchOpen} className={cn("mt-1 space-y-1", !collapsed && "ml-5 border-l border-stone-200 pl-2 dark:border-stone-800")}>
+                        {TOOL_ITEMS.map((item) => (
+                            <li key={item.to}>
+                                <SidebarLink item={item} collapsed={collapsed} active={pathname === item.to || pathname.startsWith(`${item.to}/`)} label={t(item.labelKey)} />
+                            </li>
+                        ))}
+                    </ul>
+                </div>
             </nav>
 
             <div className="mt-auto shrink-0 pt-6">
-                {/* 画布编辑器自带顶栏那排「打赏/语言/主题/版本/GitHub」，
-                    侧栏底部再放一份就是同一行图标出现两次，所以只在没有顶栏的页面渲染。
-                    顶栏的显隐规则和 AppTopNav 保持一致：首页隐藏、画布编辑器有自带的一份。 */}
+                {/* 侧栏底部操作始终保留；打赏入口仅从这里移除，顶栏入口不受影响。 */}
                 {showFooterActions ? (
-                    // 240px 宽度里这排图标会横向溢出并把版本号裁掉，
-                    // 这里让它占满宽度并允许换行；收起时只留图标，把「打赏加群」文字隐掉。
                     <div className={cn("[&>div]:w-full [&>div]:flex-wrap [&>div]:gap-1", collapsed ? "[&>div]:justify-center [&>div_button>span]:hidden" : "[&>div]:justify-start")}>
-                        <UserStatusActions showConfig />
+                        <UserStatusActions showConfig showDonation={false} />
                     </div>
                 ) : null}
             </div>
@@ -132,27 +268,28 @@ export function AppSidebar() {
     );
 }
 
-function SidebarLink({ item, collapsed, active, label }: { item: SidebarItem; collapsed: boolean; active: boolean; label: string }) {
+function SidebarLink({ item, destination = item.to, collapsed, active, label }: { item: SidebarItem; destination?: string; collapsed: boolean; active: boolean; label: string }) {
     const Icon = item.icon;
     const navigate = useNavigate();
     return (
         <Link
-            to={item.to}
-            // 已在当前项时也强制回到列表页：画布里点「我的画布」应该退出编辑器回库。
+            to={destination}
+            // 已在当前项时仍回列表页；从其它菜单返回画布才使用上次打开的地址。
             onClick={(event) => {
-                if (!active) return;
+                if (!active || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
                 event.preventDefault();
-                navigate(item.to);
+                navigate(destination);
             }}
             aria-current={active ? "page" : undefined}
             aria-label={label}
             title={label}
             className={cn(
-                "flex min-h-[42px] w-full shrink-0 items-center rounded-lg text-sm transition",
+                "relative flex min-h-[42px] w-full shrink-0 items-center rounded-lg border border-transparent text-sm transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-500",
                 collapsed ? "justify-center px-3.5" : "gap-2.5 px-3",
-                active ? "bg-stone-200/70 font-medium text-stone-950 dark:bg-white/10 dark:text-stone-100" : "text-stone-600 hover:bg-stone-100 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-100",
+                active ? "!border-violet-300 !bg-violet-100 font-semibold !text-violet-900 shadow-sm dark:!border-violet-600 dark:!bg-violet-950 dark:!text-violet-100" : "text-stone-600 hover:bg-stone-100 dark:text-stone-400 dark:hover:bg-white/5 dark:hover:text-stone-100",
             )}
         >
+            {active ? <span aria-hidden="true" data-sidebar-active-indicator className="absolute left-0 top-1/2 h-5 w-1 -translate-y-1/2 rounded-r bg-violet-600 dark:bg-violet-300" /> : null}
             <Icon className="size-[18px] shrink-0" />
             <span className={cn("truncate whitespace-nowrap transition-all", collapsed ? "max-w-0 opacity-0" : "max-w-[180px] opacity-100")}>{label}</span>
         </Link>

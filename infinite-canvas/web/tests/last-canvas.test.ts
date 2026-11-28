@@ -35,6 +35,7 @@ const {
     readLastCanvas,
     rememberLastCanvas,
     resolveResumeCanvasId,
+    resolveCanvasMenuPath,
 } = await import('../src/lib/canvas/last-canvas');
 
 beforeEach(() => {
@@ -74,6 +75,40 @@ test('画布已被删除时回落到首页', () => {
 test('没有记录或没有画布时不恢复', () => {
     expect(resolveResumeCanvasId('', ['canvas-a'])).toBe('');
     expect(resolveResumeCanvasId('canvas-a', [])).toBe('');
+});
+
+test('从其它菜单返回最后实际打开的画布，而不是列表中的第一张', () => {
+    rememberLastCanvas('canvas-a');
+    expect(resolveCanvasMenuPath({ canvasActive: false, hydrated: true, lastId: readLastCanvas(), projectIds: ['canvas-b', 'canvas-a'] })).toBe('/canvas/canvas-a');
+});
+
+test('切换到另一张画布后，菜单使用最新记录', () => {
+    const menuPath = () => resolveCanvasMenuPath({ canvasActive: false, hydrated: true, lastId: readLastCanvas(), projectIds: ['canvas-a', 'canvas-b'] });
+    rememberLastCanvas('canvas-a');
+    expect(menuPath()).toBe('/canvas/canvas-a');
+    rememberLastCanvas('canvas-b');
+    expect(menuPath()).toBe('/canvas/canvas-b');
+});
+
+test('已经在画布区域时，菜单仍返回画布库', () => {
+    expect(resolveCanvasMenuPath({ canvasActive: true, hydrated: true, lastId: 'canvas-a', projectIds: ['canvas-a'] })).toBe('/canvas');
+});
+
+test('画布未完成恢复时不使用旧记录，也不清除记录', () => {
+    rememberLastCanvas('canvas-a');
+    expect(resolveCanvasMenuPath({ canvasActive: false, hydrated: false, lastId: readLastCanvas(), projectIds: ['canvas-a'] })).toBe('/canvas');
+    expect(readLastCanvas()).toBe('canvas-a');
+    expect(resolveCanvasMenuPath({ canvasActive: false, hydrated: true, lastId: readLastCanvas(), projectIds: ['canvas-a'] })).toBe('/canvas/canvas-a');
+});
+
+test('没有记录、项目为空或上次画布已删除时，菜单回落到画布库', () => {
+    for (const [lastId, projectIds] of [['', ['canvas-a']], ['canvas-a', []], ['gone', ['canvas-a']]] as [string, string[]][]) {
+        expect(resolveCanvasMenuPath({ canvasActive: false, hydrated: true, lastId, projectIds })).toBe('/canvas');
+    }
+});
+
+test('画布菜单将 id 编码为单个路由参数', () => {
+    expect(resolveCanvasMenuPath({ canvasActive: false, hydrated: true, lastId: 'canvas?draft#1', projectIds: ['canvas?draft#1'] })).toBe('/canvas/canvas%3Fdraft%231');
 });
 
 test('会话标记同一次使用内保持不变', () => {

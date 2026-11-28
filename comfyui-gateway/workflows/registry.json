@@ -2,6 +2,27 @@
   "version": 1,
   "workflows": [
     {
+      "id": "video-h3-pika-lipsync",
+      "name": "video-h3-pika-lipsync",
+      "type": "video",
+      "label": "H3 Pika 音频驱动对口型",
+      "file": "video-h3-pika-lipsync.json",
+      "description": "独立音频驱动：1张图片或1段2–15秒参考视频，加1段驱动音频；固定24fps，时长由音频实际波形决定，整段上限149秒，超过15秒提示显存警告。固定原始五权重和Star7分块，不提供人声分离、LightX2V、负面提示词或插帧。",
+      "strictModelNames": true,
+      "strictMedia": true,
+      "outputNodes": ["142"],
+      "lipSync": { "imageInput": true, "videoInput": true, "audioRequired": true, "mode": "reference", "fps": 24, "maxAudioSeconds": 149, "minVideoSeconds": 2, "maxVideoSeconds": 15, "vocalSeparation": false, "lightx2v": false, "negative": false },
+      "source": { "kind": "lip-sync-reference", "file": "妲己大撒哔-音频驱动Pika_api.json", "sha256": "6c8eae5339aaa413dae590ab32b506decce1e0fdf2ec8875e740c130c6e765fa", "uiNodes": 24 },
+      "bindings": { "prompt": { "node": "138", "input": "value", "from": "prompt", "default": "" } },
+      "parameters": [
+        { "key": "steps", "label": "步数", "type": "number", "min": 1, "max": 50, "step": 1, "default": 8 },
+        { "key": "seed", "label": "种子", "type": "number", "min": 0, "max": 9007199254740991, "step": 1 },
+        { "key": "loraStrength", "label": "Pika LoRA 强度", "type": "number", "min": 0, "max": 1.5, "step": 0.05, "default": 0.75 },
+        { "key": "firstSeconds", "label": "截取前段秒数", "type": "number", "min": 0, "max": 150, "step": 0.1, "default": 0, "description": "0为整段，非零最小0.2；实际有效音频不得超过149秒。" },
+        { "key": "attention", "label": "注意力后端", "type": "select", "default": "comfy kitchen attention", "options": ["comfy kitchen attention", "pytorch attention"] }
+      ]
+    },
+    {
       "id": "creation-image-qwen21-edit",
       "name": "creation-image-qwen21-edit",
       "type": "image",
@@ -564,6 +585,182 @@
         }
       ],
       "audioMode": "music"
+    },
+    {
+      "id": "image-qwen21-anime-to-real-local6",
+      "name": "image-qwen21-anime-to-real-local6",
+      "type": "image",
+      "label": "Qwen 2.1 动漫转真人·本地已有权重·6步版",
+      "file": "image-qwen21-anime-to-real-local6.json",
+      "description": "独立本地6步版：普通 Qwen 2.1 BF16、Qwen3VL 8B INT8、2.1 VAE、Anime2Real Alpha 与 p_q 6步 v0.2 LoRA；固定 Euler + 手动 sigma、CFG 1、加速强度 1。默认原图尺寸，可选固定尺寸和真人化强度。模型配置仅允许这五项同名权重的安装子目录映射，禁止 Turbo 底模叠加加速或更换其他加速 LoRA；不修改原始版或默认项。",
+      "strictModelNames": true,
+      "outputNodes": ["490"],
+      "source": {
+        "kind": "anime-to-real-local6",
+        "file": "image-qwen21-anime-to-real.json",
+        "bundled": true
+      },
+      "bindings": {
+        "image": {
+          "node": "470",
+          "input": "image",
+          "from": "image",
+          "imageIndex": 0,
+          "required": true
+        },
+        "prompt": { "node": "488", "input": "prompt", "required": true },
+        "negative": { "node": "488", "input": "negative_prompt", "default": "" },
+        "seed": {
+          "node": "485",
+          "input": "noise_seed",
+          "from": "params.seed",
+          "transform": "int",
+          "random": true
+        },
+        "cfg": { "node": "485", "input": "cfg", "value": 1 },
+        "addNoise": { "node": "485", "input": "add_noise", "value": true },
+        "sampler": { "node": "496", "input": "sampler_name", "value": "euler" },
+        "sigmas": {
+          "node": "497",
+          "input": "sigmas",
+          "value": "1.0,0.961054,0.918949,0.769302,0.545554,0.222292,0"
+        },
+        "accelerationStrength": { "node": "495", "input": "strength_model", "value": 1 },
+        "realismStrength": {
+          "node": "491",
+          "input": "strength_model",
+          "from": "params.realismStrength",
+          "transform": "realismStrength",
+          "default": 1
+        },
+        "fixedSize": { "node": "486", "input": "switch", "from": "params.fixedSize", "default": false },
+        "width": { "node": "483", "input": "width", "from": "size.width", "transform": "int", "default": 864 },
+        "height": { "node": "483", "input": "height", "from": "size.height", "transform": "int", "default": 1152 },
+        "filenamePrefix": { "node": "490", "input": "filename_prefix", "value": "anime-to-real-local6/result" }
+      },
+      "parameters": [
+        { "key": "seed", "label": "种子", "type": "number", "min": 0, "max": 9007199254740991, "step": 1, "description": "留空则每次随机" },
+        { "key": "fixedSize", "label": "固定尺寸", "type": "boolean", "default": false, "description": "默认使用输入图尺寸；开启后使用指定宽高，未指定时为864×1152。" },
+        { "key": "realismStrength", "label": "真人化 LoRA 强度", "type": "number", "min": 0, "max": 2, "step": 0.05, "default": 1 }
+      ]
+    },
+    {
+      "id": "image-qwen21-anime-to-real",
+      "name": "image-qwen21-anime-to-real",
+      "type": "image",
+      "label": "Qwen 2.1 动漫转真人",
+      "file": "image-qwen21-anime-to-real.json",
+      "description": "图工坊动漫转真人专用：保留原始 Qwen 2.1 FP16、Qwen3VL 8B、2.1 VAE、双 LoRA 与 Cache 链，默认 Euler/simple 8步、CFG 1；默认跟随输入图尺寸，开启固定尺寸后使用指定宽高。不自动替换缺失权重。",
+      "strictModelNames": true,
+      "outputNodes": [
+        "490"
+      ],
+      "source": {
+        "kind": "anime-to-real-reference",
+        "file": "Qwen-Image-2.1 动漫转真人_api.json",
+        "bundled": true
+      },
+      "bindings": {
+        "image": {
+          "node": "470",
+          "input": "image",
+          "from": "image",
+          "imageIndex": 0,
+          "required": true
+        },
+        "prompt": {
+          "node": "488",
+          "input": "prompt",
+          "required": true
+        },
+        "negative": {
+          "node": "488",
+          "input": "negative_prompt",
+          "default": ""
+        },
+        "seed": {
+          "node": "485",
+          "input": "seed",
+          "from": "params.seed",
+          "transform": "int",
+          "random": true
+        },
+        "steps": {
+          "node": "485",
+          "input": "steps",
+          "from": "params.steps",
+          "transform": "int",
+          "default": 8
+        },
+        "cfg": {
+          "node": "485",
+          "input": "cfg",
+          "from": "params.cfg",
+          "transform": "float",
+          "default": 1
+        },
+        "fixedSize": {
+          "node": "486",
+          "input": "switch",
+          "from": "params.fixedSize",
+          "default": false
+        },
+        "width": {
+          "node": "483",
+          "input": "width",
+          "from": "size.width",
+          "transform": "int",
+          "default": 864
+        },
+        "height": {
+          "node": "483",
+          "input": "height",
+          "from": "size.height",
+          "transform": "int",
+          "default": 1152
+        },
+        "filenamePrefix": {
+          "node": "490",
+          "input": "filename_prefix",
+          "value": "anime-to-real/result"
+        }
+      },
+      "parameters": [
+        {
+          "key": "steps",
+          "label": "步数",
+          "type": "number",
+          "min": 1,
+          "max": 50,
+          "step": 1,
+          "default": 8
+        },
+        {
+          "key": "cfg",
+          "label": "CFG",
+          "type": "number",
+          "min": 0,
+          "max": 20,
+          "step": 0.1,
+          "default": 1
+        },
+        {
+          "key": "seed",
+          "label": "种子",
+          "type": "number",
+          "min": 0,
+          "max": 9007199254740991,
+          "step": 1,
+          "description": "留空则每次随机"
+        },
+        {
+          "key": "fixedSize",
+          "label": "固定输出尺寸",
+          "type": "boolean",
+          "default": false,
+          "description": "关闭时跟随输入图尺寸；开启后使用指定宽高，未指定时为 864×1152"
+        }
+      ]
     },
     {
       "id": "image-z-image-turbo",
@@ -2015,10 +2212,10 @@
           "input": "upscaling_mode",
           "from": "params.factor",
           "map": {
-            "1.5": "1.5x (Quality)",
-            "1.724": "1.724x (Balanced)",
             "2": "2x (Performance)",
-            "3": "3x (Ultra Performance)"
+            "3": "3x (Ultra Performance)",
+            "1.5": "1.5x (Quality)",
+            "1.724": "1.724x (Balanced)"
           },
           "default": "1.5x (Quality)"
         },
@@ -5146,6 +5343,7 @@
       "name": "video-hyperflow-ref2va-6p2",
       "type": "video",
       "file": "video-hyperflow-ref2va-6p2.json",
+      "strictModelNames": true,
       "description": "HyperFlow H3 Flash INT8 · 文生 / 首尾帧 / 多参三模式 · 8 步 schedule（6 低清 / 2 高清 SelfLift）· 画布 Sage/Sol/TRT VAE/T8；模式内切换，不换模型。",
       "defaults": {
         "76.strict_prompt_tags": false
@@ -6283,6 +6481,132 @@
           "description": "留空则每次随机"
         }
       ]
+    },
+    {
+      "id": "video-h3-2.0-_api",
+      "name": "video-H3动作迁移2.0！进阶版，史诗强化！_api",
+      "type": "video",
+      "label": "video-h3-2.0-_api",
+      "description": "",
+      "file": "video-h3-2.0-_api.json",
+      "bindings": {
+        "seed": {
+          "node": "256",
+          "input": "noise_seed",
+          "random": true
+        },
+        "steps": {
+          "node": "261",
+          "input": "steps",
+          "from": "quality.steps",
+          "default": 12
+        },
+        "image": {
+          "node": "51",
+          "input": "image",
+          "from": "image",
+          "imageIndex": 0
+        },
+        "width": {
+          "node": "265",
+          "input": "width",
+          "from": "size.width",
+          "transform": "snap32"
+        },
+        "height": {
+          "node": "265",
+          "input": "height",
+          "from": "size.height",
+          "transform": "snap32"
+        },
+        "length": {
+          "node": "265",
+          "input": "length",
+          "from": "seconds",
+          "transform": "secondsToFrames17",
+          "fps": 24
+        },
+        "prompt": {
+          "node": "263",
+          "input": "text"
+        }
+      },
+      "defaults": {},
+      "presets": {},
+      "parameters": [],
+      "lora": null,
+      "importedAt": "2026-11-24T15:47:19.095Z",
+      "source": {
+        "kind": "path",
+        "path": "D:\\software\\ComfyUI_windows_portable\\ComfyUI\\user\\default\\workflows\\H3动作迁移2.0！进阶版，史诗强化！_api.json"
+      }
+    },
+    {
+      "id": "video-h3-_api",
+      "name": "video-H3单采超必杀【圣光版】_api",
+      "type": "video",
+      "label": "video-h3-_api",
+      "description": "",
+      "file": "video-h3-_api.json",
+      "bindings": {
+        "seed": {
+          "node": "129",
+          "input": "noise_seed",
+          "random": true
+        },
+        "image": {
+          "node": "188",
+          "input": "image",
+          "from": "image",
+          "imageIndex": 0
+        },
+        "image2": {
+          "node": "189",
+          "input": "image",
+          "from": "image",
+          "imageIndex": 1
+        },
+        "width": {
+          "node": "136",
+          "input": "width",
+          "from": "size.width",
+          "transform": "snap32"
+        },
+        "height": {
+          "node": "136",
+          "input": "height",
+          "from": "size.height",
+          "transform": "snap32"
+        },
+        "length": {
+          "node": "136",
+          "input": "length",
+          "from": "seconds",
+          "transform": "secondsToFrames17",
+          "fps": 24
+        },
+        "image3": {
+          "node": "136",
+          "input": "ref_images.ref_image_2",
+          "from": "image",
+          "imageIndex": 2
+        },
+        "image4": {
+          "node": "136",
+          "input": "ref_images.ref_image_3",
+          "from": "image",
+          "imageIndex": 3
+        }
+      },
+      "defaults": {},
+      "presets": {},
+      "parameters": [],
+      "lora": null,
+      "importedAt": "2026-11-24T15:47:19.481Z",
+      "source": {
+        "kind": "path",
+        "path": "D:\\software\\ComfyUI_windows_portable\\ComfyUI\\user\\default\\workflows\\H3单采超必杀【圣光版】_api.json"
+      }
     }
   ]
 }

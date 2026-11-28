@@ -2,6 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import { probeVideoInfo } from "./video-probe.js";
+import { LIP_SYNC_ID, lipSyncUploadFiles, validateLipSyncRequest } from "./lip-sync.js";
+import { registerVoiceStudioRoutes } from "./voice-studio.js";
+import { registerSongStudioRoutes } from "./song-studio.js";
+import { createDigitalHumanJobs } from "./digital-human-jobs.js";
 import { ensureSourceAudio, extractVideoFrames, fitViggleSourceCanvas, flattenViggleReferences, padSourceForSegment, planViggleSegments, runViggleLongVideo, scoreVideoFrames } from "./viggle-long.js";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -21,6 +25,7 @@ import { createLogger, loadConfig } from "./config.js";
 import { describeAutoDirectories, detectComfyLayout, directoryLoadReport, manualCustomNodeRoots, normalizeDirectorySettings, saveDirectorySettings, scanDirectories, validateDirectorySettings, writeManagedExtraPaths } from "./directories.js";
 import { pickFolder } from "./folder-picker.js";
 import { createMainModelStore } from "./main-models.js";
+import { createLocalLlmStore, localLlmOptions } from "./local-llm.js";
 import { createModelEventBus } from "./model-events.js";
 import { createRegistry } from "./registry.js";
 import { createSessionTracker } from "./sessions.js";
@@ -44,6 +49,13 @@ import { createStoryboardStore } from "./storyboard-projects.js";
 import { createStoryboardAi } from "./storyboard-ai.js";
 import { createNovelStore } from "./novel-projects.js";
 import { createNovelAi } from "./novel-ai.js";
+import { createDramaStore } from "./drama-projects.js";
+import { createDramaJobManager } from "./drama-jobs.js";
+import { createDramaMediaExecutor } from "./drama-media.js";
+import { createDramaAi, resolveDramaEngine } from "./drama-ai.js";
+import { generateDramaUnit } from "./drama-generation.js";
+import { createHomeAgent, HomeAgentError, HOME_VIDEO_WORKFLOW, validateHomeVideoMedia } from "./home-agent.js";
+import { auditDramaProject, isCompleteH3Prompt } from "./drama-skill.js";
 import { createBundleManager } from "./workflow-bundle-manager.js";
 import { buildWorkflowGraph, describeWorkflowGraph, detectWorkflowProblems } from "./ui-workflow.js";
 import { applyMossLayoutPrompt } from "./layout-prompt.js";
@@ -51,6 +63,7 @@ import { collectOutputFiles, runAudio, runImage, runVideo, runWorkflow } from ".
 import { createSkinUnlockStore } from "./skin-unlocks.js";
 import { readSystemStats } from "./system-stats.js";
 import { createTaskStore } from "./tasks.js";
+import { createMediaDeletion, createOutputRegistry, mediaDeletionOwner } from "./media-deletion.js";
 import { applyUpdate, checkForUpdate, detectInterruptedUpdate, getUpdateProgress, recoverWorkflowBackups, restoreInterruptedUpdate } from "./update.js";
 import { uploadImages } from "./uploads.js";
 import { buildScene3dPrompt, evaluateScene3dMetrics, placeSource, prepareSeamAssets, resolveScene3dPython, scene3dScriptPath, SCENE3D_PANO_ID, SCENE3D_SEAM_ID, stitchPanorama } from "./scene3d.js";
@@ -59,7 +72,7 @@ import { createWorkflowVisibilityStore } from "./workflow-visibility.js";
 import { createWorkflowLabelStore } from "./workflow-labels.js";
 import { assertModelConfigurable, createWorkflowModelOverrideStore, validateWorkflowModelPatch, workflowModelFields } from "./workflow-model-overrides.js";
 import { missingNodeClasses, workflowAvailabilityProblem } from "./workflow-availability.js";
-import { alignH3Frames, alignViggleFramesUp, capH3ReferenceFrames, framesFromSeconds, extFromMime, jsonError, nowIso, parseSize, randomId, safeFileName, sleep, VIGGLE_MAX_FRAMES, VIGGLE_MIN_FRAMES } from "./util.js";
+import { alignH3Frames, alignViggleFramesUp, capH3ReferenceFrames, framesFromSeconds, extFromMime, jsonError, nowIso, parseSize, randomId, safeFileName, sleep, uniqueFileName, VIGGLE_MAX_FRAMES, VIGGLE_MIN_FRAMES } from "./util.js";
 import { exceedsH3PixelLimit, h3PixelLimitMessage, snap32 } from "./h3-canvas-limit.js";
 import { findMissingSwapChainModels, isModelCatalogReady, missingSwapChainMessage } from "./swap-chain-models.js";
 
@@ -277,20 +290,20 @@ function imageFilesFrom(files = []) {
   return files.filter((file) => /image|frame/i.test(file.fieldname || ""));
 }
 
-function orderedVideoFiles(files = []) {
+function orderedVideoFiles(files = [], { preserveAll = false } = {}) {
   const groups = ["first_frame", "last_frame", "image", "image[]", "images"];
   const ordered = [];
   const seen = new Set();
   const push = (file) => {
     if (!file?.buffer) return;
-    const hash = crypto.createHash("sha1").update(file.buffer).digest("hex");
-    if (seen.has(hash)) return;
-    seen.add(hash);
+    const identity = preserveAll ? file : crypto.createHash("sha1").update(file.buffer).digest("hex");
+    if (seen.has(identity)) return;
+    seen.add(identity);
     ordered.push(file);
   };
   for (const group of groups) files.filter((file) => file.fieldname === group).forEach(push);
   for (const file of files) if (/image|frame/i.test(file.fieldname || "")) push(file);
-  return ordered.slice(0, 8);
+  return preserveAll ? ordered : ordered.slice(0, 8);
 }
 
 function orderedPromptImages(files = []) {
@@ -313,12 +326,14 @@ function orderedPromptImages(files = []) {
   return ordered.slice(0, 15);
 }
 
-function orderedVideoRefFiles(files = []) {
-  return files.filter((file) => file?.buffer && /^videos?(\[\])?$/i.test(file.fieldname || "")).slice(0, 1);
+function orderedVideoRefFiles(files = [], { preserveAll = false } = {}) {
+  const selected = files.filter((file) => file?.buffer && /^videos?(\[\])?$/i.test(file.fieldname || ""));
+  return preserveAll ? selected : selected.slice(0, 1);
 }
 
-function orderedAudioRefFiles(files = []) {
-  return files.filter((file) => file?.buffer && /^audios?(\[\])?$/i.test(file.fieldname || "")).slice(0, 2);
+function orderedAudioRefFiles(files = [], { preserveAll = false } = {}) {
+  const selected = files.filter((file) => file?.buffer && /^audios?(\[\])?$/i.test(file.fieldname || ""));
+  return preserveAll ? selected : selected.slice(0, 2);
 }
 
 const RGBA_PROMPT_PREFIX = "This is an RGBA format image with transparency.";
@@ -500,7 +515,7 @@ function isLoopbackPeer(address) {
   return raw === "::1" || raw === "localhost" || raw.startsWith("127.");
 }
 
-export async function stopGateway({ tasks, comfy, setup, server, abortActiveRequests, assistant, logger } = {}) {
+export async function stopGateway({ tasks, comfy, setup, server, abortActiveRequests, assistant, logger, dramaJobs, digitalHumanJobs } = {}) {
   try {
     setup?.stop?.();
   } catch {
@@ -521,7 +536,10 @@ export async function stopGateway({ tasks, comfy, setup, server, abortActiveRequ
   } catch {
     /* 同上 */
   }
+  const digitalHumanClosing = digitalHumanJobs?.close?.();
+  await dramaJobs?.shutdown?.();
   const result = await tasks.cancelInFlight(comfy, { timeoutMs: 2500 });
+  await digitalHumanClosing;
   if (result.total) logger?.info?.(`关停取消 ${result.total} 个在途任务${result.timedOut ? "（等待超时）" : ""}`);
   await tasks.persistNow();
   return result;
@@ -585,16 +603,25 @@ export async function createGatewayApp(overrides = {}) {
     workflowOverride: workflowModels.apply,
   });
   await registry.load();
+  const outputRegistry = createOutputRegistry({ config, logger, getComfyUrl: () => comfy.baseUrl(), getComfyRoot: () => setup.comfyRootForScan?.() || config.comfyDir });
+  await outputRegistry.load();
+  comfy.registerGeneratedOutput = outputRegistry.registerComfy;
   const tasks = createTaskStore({
     dataDir: config.dataDir,
+    outputDir: config.outputDir,
+    outputRegistry,
     logger,
     retentionDays: config.taskRetentionDays,
     maxTasks: config.maxStoredTasks,
   });
   await tasks.load();
+  const resultResponse = (req, result) => result && Object.fromEntries(Object.entries(result).map(([key, value]) => [
+    key, Array.isArray(value) ? value.map((item) => item?.url ? { ...item, url: absoluteTaskUrl(config, req, item.url) } : item) : value?.url ? { ...value, url: absoluteTaskUrl(config, req, value.url) } : value,
+  ]));
   const taskResponse = (req, task) => {
     const data = tasks.publicTask(task);
-    return { ...data, url: data.url ? absoluteTaskUrl(config, req, data.url) : null };
+    const steps = data.object === "image" ? previewHub.getByRequest(task.id) : null;
+    return { ...data, ...(steps?.total > 0 ? { steps: { step: steps.step || 0, total: steps.total } } : {}), url: data.url ? absoluteTaskUrl(config, req, data.url) : null, result: resultResponse(req, data.result) };
   };
   const freeWorkflows = createFreeWorkflowStore({
     dataDir: config.dataDir,
@@ -626,10 +653,16 @@ export async function createGatewayApp(overrides = {}) {
   await workflowApps.load();
   const storyboards = createStoryboardStore({ dataDir: config.dataDir, logger });
   await storyboards.load();
-  const storyboardAi = createStoryboardAi({ logger, comfy });
+  const localLlm = createLocalLlmStore({ dataDir: config.dataDir, logger });
+  await localLlm.load();
+  const storyboardAi = createStoryboardAi({ logger, comfy, localModel: localLlm.model });
   const novels = createNovelStore({ dataDir: config.dataDir, logger });
   await novels.load();
-  const novelAi = createNovelAi({ logger, comfy });
+  const novelAi = createNovelAi({ logger, comfy, localModel: localLlm.model });
+  const dramas = createDramaStore({ dataDir: config.dataDir, logger });
+  await dramas.load();
+  const dramaAi = createDramaAi({ logger, comfy, previewHub, localModel: localLlm.model });
+  const homeAgent = createHomeAgent({ logger, comfy, localModel: localLlm.model, localSettings: localLlm.snapshot, timeoutMs: config.requestTimeoutMs });
   const skinUnlocks = createSkinUnlockStore({ dataDir: config.dataDir, logger });
   await skinUnlocks.load();
   const workflowVisibility = createWorkflowVisibilityStore({ dataDir: config.dataDir, logger });
@@ -761,11 +794,15 @@ export async function createGatewayApp(overrides = {}) {
     userModelAliasFor: setup.userModelAliasFor,
     modelAliasFor: setup.modelAliasFor,
     loaderSpecs: () => setup.modelLoaderSpecs?.(),
+    localLlmSettings: localLlm.overrides,
   });
   // 歌词优化复用本机/云端文本 API（assistant/agent-provider.json），与写歌路由分开，互不影响。
   const lyricsOptimizer = createLyricsOptimizer({ appRoot: config.appRoot });
   const videoInterpolator = createVideoInterpolator({ config, logger });
   const videoMerger = createVideoMerger({ config, logger });
+  const dramaMedia = createDramaMediaExecutor({ config, comfy, registry, setup, tasks, videoMerger, logger, readLocalOutput, reloadRegistryAndSnapshot, requireModel, requireWorkflowMode, buildContext, uploadImages, isPromptDeleted: (id) => outputRegistry.isPromptDeleted(id) });
+  const dramaJobs = createDramaJobManager({ dataDir: config.dataDir, dramas, dramaAi, executeMedia: dramaMedia, logger });
+  await dramaJobs.load();
 
   // 把 parameters.optionsFrom（如 "UpscaleModelLoader.model_name"）替换成 ComfyUI 实时选项。
   const isUpscaleModelOption = (name) => {
@@ -843,8 +880,33 @@ export async function createGatewayApp(overrides = {}) {
     }
     next();
   });
+  app.use("/api/home/agent", express.json({ limit: "16mb" }));
   app.use(express.json({ limit: "50mb" }));
   app.use(express.urlencoded({ extended: true, limit: "50mb" }));
+  // 音工坊只连接明确配置的地址；禁止自动扫端口后换到另一套 ComfyUI。
+  const voiceComfy = overrides.voiceStudio?.comfy || createComfyClient({
+    baseUrl: config.comfyUrl, autoDiscover: false, timeoutMs: config.requestTimeoutMs,
+    downloadTimeoutMs: config.comfyDownloadTimeoutMs, retryAttempts: 1, logger,
+  });
+  voiceComfy.registerGeneratedOutput = outputRegistry.registerComfy;
+  registerVoiceStudioRoutes({ app, config, comfy: voiceComfy, tasks, taskResponse, readLocalOutput, logger,
+    checkCapabilities: overrides.voiceStudio?.checkCapabilities, probe: overrides.voiceStudio?.probe,
+    run: overrides.voiceStudio?.run, upload: overrides.voiceStudio?.upload });
+  const songComfy = overrides.songStudio?.comfy || voiceComfy;
+  songComfy.registerGeneratedOutput = outputRegistry.registerComfy;
+  registerSongStudioRoutes({ app, config, comfy: songComfy, tasks, taskResponse, readLocalOutput, logger,
+    checkCapabilities: overrides.songStudio?.checkCapabilities, run: overrides.songStudio?.run });
+  const mediaDeletion = createMediaDeletion({ config, tasks, registry: outputRegistry, comfy, isBusy: () => activeRequests.size > 0 || dramaJobs.busy() });
+  app.post("/api/media/delete-plan", async (req, res) => {
+    const owner = mediaDeletionOwner(req, config);
+    const requestOrigin = `${req.protocol}://${req.get("host")}`;
+    const gatewayOrigin = localOriginHosts.has(req.hostname) ? requestOrigin : config.publicBaseUrl;
+    res.json(await mediaDeletion.plan({ items: req.body?.items, owner, gatewayOrigin }));
+  });
+  app.post("/api/media/delete-commit", async (req, res) => {
+    const owner = mediaDeletionOwner(req, config);
+    res.json(await mediaDeletion.commit({ token: req.body?.token, confirmed: req.body?.confirmed, owner }));
+  });
   registerAgentCloudRoutes(app, { config });
   const upload = multer({
     storage: createBoundedMemoryStorage(config.maxTotalUploadBytes),
@@ -883,6 +945,50 @@ export async function createGatewayApp(overrides = {}) {
       tasks: { count: tasks.list().length, retentionDays: config.taskRetentionDays, maxStoredTasks: config.maxStoredTasks },
       uptimeSeconds: Math.round(process.uptime()),
     });
+  });
+
+  app.post("/api/home/agent", async (req, res) => {
+    const abort = abortOnDisconnect(req, res, registerActiveRequest);
+    const streaming = /(?:^|,)\s*application\/x-ndjson\s*(?:;|,|$)/i.test(req.get("accept") || "");
+    const send = (event) => {
+      if (!res.destroyed && !res.writableEnded) res.write(`${JSON.stringify(event)}\n`);
+    };
+    if (streaming) {
+      res.set({ "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no" });
+      res.flushHeaders();
+    }
+    try {
+      const result = await homeAgent.chat(req.body, { signal: abort.signal, onEvent: streaming ? send : undefined });
+      if (!abort.signal.aborted && !res.destroyed) {
+        if (streaming) { send({ type: "result", ...result }); res.end(); }
+        else res.json(result);
+      }
+    } catch (error) {
+      if (res.destroyed) return;
+      if (!streaming) {
+        if (!abort.signal.aborted) throw error;
+        return;
+      }
+      const failure = error instanceof HomeAgentError ? error : new HomeAgentError("首页 Agent 处理失败");
+      // 已发送响应头后只能发送流内错误，不再交给 JSON 错误中间件。
+      if (!res.writableEnded) res.end(`${JSON.stringify({ type: "error", error: { message: failure.message, code: failure.code } })}\n`);
+    } finally {
+      abort.cleanup();
+    }
+  });
+
+  app.get("/api/settings/local-llm", (_req, res) => {
+    res.json({ ok: true, settings: localLlm.snapshot() });
+  });
+
+  app.put("/api/settings/local-llm", async (req, res) => {
+    const settings = await localLlm.save(req.body || {});
+    res.json({ ok: true, settings });
+  });
+
+  app.get("/api/settings/local-llm/models", async (_req, res) => {
+    const objectInfo = await comfy.objectInfo({ signal: AbortSignal.timeout(25000) });
+    res.json({ ok: true, ...localLlmOptions(objectInfo) });
   });
 
   app.get("/api/setup/status", (_req, res) => {
@@ -1233,6 +1339,385 @@ export async function createGatewayApp(overrides = {}) {
     } catch (error) {
       if (error instanceof HttpError) throw error;
       throw new HttpError(error?.message || "生成失败", { status: error?.status || 502, code: error?.code || "novel_ai_failed", details: error?.details });
+    }
+  });
+
+  // ---- AI 漫剧 ----
+  // 一个漫剧项目 = 小说原文 + 章节 + 分镜 + 素材库 + 成片。
+  // 与小说工程/分镜导演台同一套存储理由：长周期编辑，清一次缓存就没了等于白做。
+  app.get("/api/drama-jobs/capabilities", (_req, res) => res.json({ version: 1, background: true, mediaPersistence: true, mediaRecovery: "comfy-prompt-v1", automaticPipeline: true }));
+  app.get("/api/dramas/:id/jobs", (req, res) => {
+    const project = dramas.get(req.params.id);
+    if (!project) throw new HttpError("漫剧项目不存在", { status: 404, code: "drama_not_found" });
+    res.json({ jobs: dramaJobs.list(req.params.id), active: dramaJobs.active(req.params.id), project });
+  });
+  app.get("/api/dramas/:id/jobs/:jobId", (req, res) => {
+    const job = dramaJobs.get(req.params.id, req.params.jobId);
+    if (!job) throw new HttpError("后台任务不存在", { status: 404, code: "drama_job_not_found" });
+    res.json({ job, project: dramas.get(req.params.id) });
+  });
+  app.post("/api/dramas/:id/jobs", async (req, res) => {
+    if (generatingDramas.has(req.params.id)) throw new HttpError("旧版生成请求尚未结束", { status: 409, code: "drama_generation_busy" });
+    const job = await dramaJobs.submit(req.params.id, req.body);
+    res.status(202).json({ job, project: dramas.get(req.params.id) });
+  });
+  app.post("/api/dramas/:id/jobs/:jobId/cancel", async (req, res) => res.json({ job: await dramaJobs.cancel(req.params.id, req.params.jobId) }));
+  app.post("/api/dramas/:id/jobs/:jobId/resume", async (req, res) => res.json({ job: await dramaJobs.resume(req.params.id, req.params.jobId, { cloud: req.body?.cloud }), project: dramas.get(req.params.id) }));
+  app.post("/api/dramas/:id/media", upload.single("file"), async (req, res) => {
+    if (dramaJobs.active(req.params.id)) throw new HttpError("后台任务执行中，暂不能替换输入媒体", { status: 409, code: "drama_job_busy" });
+    const { kind, assetKind, id: targetId, expectedStorageKey } = req.body || {};
+    if (!["asset", "shot-image", "shot-video", "film"].includes(kind) || !req.file?.buffer?.length) throw new HttpError("媒体迁移参数无效", { status: 400 });
+    if (kind === "asset" && !["characters", "scenes", "props", "audios", "musics"].includes(assetKind)) throw new HttpError("素材类型无效", { status: 400 });
+    const buffer = req.file.buffer;
+    let ext = "";
+    if (buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ext = "png";
+    else if (buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255) ext = "jpg";
+    else if (buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WEBP") ext = "webp";
+    else if (buffer.toString("ascii", 4, 8) === "ftyp") ext = "mp4";
+    else if (buffer.toString("ascii", 0, 4) === "RIFF" && buffer.toString("ascii", 8, 12) === "WAVE") ext = "wav";
+    else if (buffer.toString("ascii", 0, 3) === "ID3" || buffer[0] === 255 && (buffer[1] & 224) === 224) ext = "mp3";
+    else if (buffer.toString("ascii", 0, 4) === "OggS") ext = "ogg";
+    else if (buffer.toString("ascii", 0, 4) === "fLaC") ext = "flac";
+    else if (buffer.subarray(0, 4).equals(Buffer.from([26, 69, 223, 163]))) ext = "webm";
+    const expected = kind === "film" || kind === "shot-video" ? ["mp4", "webm"] : kind === "asset" && ["audios", "musics"].includes(assetKind) ? ["wav", "mp3", "ogg", "mp4", "flac", "webm"] : ["png", "jpg", "webp"];
+    if (!expected.includes(ext)) throw new HttpError("媒体内容与类型不符", { status: 400, code: "invalid_media_type" });
+    const p = dramas.get(req.params.id);
+    const key = kind === "shot-image" ? "imageStorageKey" : kind === "shot-video" ? "videoStorageKey" : "storageKey";
+    const urlKey = kind === "shot-image" ? "imageUrl" : kind === "shot-video" ? "videoUrl" : "url";
+    const lookup = (project) => kind === "asset" ? project.assets[assetKind].find((a) => a.id === targetId) : kind === "film" ? project.films.find((f) => f.id === targetId) : project.shots.find((s) => s.id === targetId);
+    if (!p || !lookup(p)) throw new HttpError("媒体目标不存在", { status: 404 });
+    if ((lookup(p)[key] || "") !== String(expectedStorageKey || "")) throw new HttpError("媒体引用已改变，停止迁移", { status: 409 });
+    const saved = await tasks.saveOutput(randomId("drama_import_"), buffer, ext);
+    const project = await dramas.update(p.id, (latest) => {
+      const target = lookup(latest);
+      if (!target || (target[key] || "") !== String(expectedStorageKey || "")) throw new HttpError("迁移期间引用已改变", { status: 409 });
+      const replace = (item) => item.id === targetId ? { ...item, [urlKey]: saved.url } : item;
+      if (kind === "asset") return { assets: { ...latest.assets, [assetKind]: latest.assets[assetKind].map(replace) } };
+      if (kind === "film") return { films: latest.films.map(replace) };
+      return { shots: latest.shots.map(replace) };
+    });
+    res.json({ project, url: saved.url });
+  });
+
+  app.get("/api/dramas", (_req, res) => {
+    res.json({ dramas: dramas.list() });
+  });
+
+  app.get("/api/dramas/:id", (req, res) => {
+    const project = dramas.get(req.params.id);
+    if (!project) throw new HttpError("漫剧项目不存在", { status: 404, code: "drama_not_found" });
+    res.json({ project });
+  });
+
+  /** 交付校验：分镜语速/气口/锁人、锁定表完整性、H3 六段式、BGM 开关。 */
+  app.get("/api/dramas/:id/audit", (req, res) => {
+    const project = dramas.get(req.params.id);
+    if (!project) throw new HttpError("漫剧项目不存在", { status: 404, code: "drama_not_found" });
+    const issues = auditDramaProject(project);
+    res.json({ issues, ok: issues.length === 0 });
+  });
+
+  app.post("/api/dramas", async (req, res) => {
+    const body = req.body || {};
+    const project = await dramas.create({ name: body.name, idea: body.idea, synopsis: body.synopsis, settings: body.settings });
+    res.status(201).json({ project });
+  });
+
+  app.put("/api/dramas/:id", async (req, res) => {
+    if (dramaJobs.active(req.params.id)) throw new HttpError("后台任务执行中，编辑草稿保留，停止或完成后再保存", { status: 409, code: "drama_job_busy" });
+    const project = await dramas.update(req.params.id, req.body || {});
+    if (!project) throw new HttpError("漫剧项目不存在", { status: 404, code: "drama_not_found" });
+    res.json({ project });
+  });
+
+  app.delete("/api/dramas/:id", async (req, res) => {
+    if (dramaJobs.active(req.params.id)) throw new HttpError("请先显式停止后台任务再删除项目", { status: 409, code: "drama_job_busy" });
+    const removed = await dramas.remove(req.params.id);
+    if (!removed) throw new HttpError("漫剧项目不存在", { status: 404, code: "drama_not_found" });
+    res.json({ ok: true });
+  });
+
+  // 素材合并：同名的沿用旧记录（保留已生成的图），新出现的追加。
+  const mergeDramaAssets = (current = {}, incoming = {}) => {
+    const next = { ...current };
+    for (const kind of ["characters", "scenes", "props", "audios", "musics"]) {
+      const list = Array.isArray(next[kind]) ? [...next[kind]] : [];
+      for (const item of Array.isArray(incoming[kind]) ? incoming[kind] : []) {
+        if (!item?.name) continue;
+        const existing = list.find((entry) => entry.name === item.name || (item.id && entry.id === item.id));
+        if (existing) {
+          // 已有素材只补空字段，不覆盖用户手改过的提示词和已出的图。
+          next[kind] = list.map((entry) => (entry === existing ? { ...item, ...existing, prompt: existing.prompt || item.prompt } : entry));
+          continue;
+        }
+        list.push(item);
+      }
+      next[kind] = list.map((entry, index) => ({ ...entry, id: entry.id || `${kind}-${index + 1}` }));
+    }
+    return next;
+  };
+
+  /**
+   * 生成一步。step:
+   * - novel：故事想法 → 书名/梗概/章节骨架
+   * - chapters：只重排章节骨架（已有正文按 seq 保留）
+   * - write：写指定章的正文（chapterId 缺省则取第一个有章纲但没正文的）
+   * - storyboard：生成指定章的分镜（chapterId 必填；append=true 时接在已有镜头后面，用于断续生成）
+   * - assets：只抽素材库
+   * - locks：整剧锁定表（服装/发型/音色/位置 + 统一参考图编号）
+   * - h3：把分镜编译成 H3 六段式提示词（chapterId 可选，缺省编译全部）
+   */
+  const generatingDramas = new Set();
+  app.post("/api/dramas/:id/generate", async (req, res) => {
+    const id = req.params.id;
+    if (generatingDramas.has(id) || dramaJobs.active(id)) throw new HttpError("该项目正在生成，请等待当前任务保存后再继续", { status: 409, code: "drama_generation_busy" });
+    const project = dramas.get(id);
+    if (!project) throw new HttpError("漫剧项目不存在", { status: 404, code: "drama_not_found" });
+    const body = req.body || {};
+    const step = String(body.step || "novel").toLowerCase();
+    const engine = resolveDramaEngine(body.engine, project.settings.engine);
+    const cloud = body.cloud;
+    const idea = body.idea !== undefined ? String(body.idea) : project.idea;
+    const style = body.style !== undefined ? String(body.style) : project.settings.style;
+    // 背景音乐开关统一在入口算一次：分镜、锁定表和 H3 编译都要知道要不要写 BGM。
+    const music = body.musicEnabled !== undefined ? Boolean(body.musicEnabled) : project.settings.musicEnabled === true;
+    // 同一 POST 可选流式状态，不另开一条生成请求；旧客户端仍得到原来的 JSON。
+    const streamed = body.stream === true;
+    const lifecycle = abortOnDisconnect(req, res);
+    const startedAt = Date.now();
+    let lastProgress = { phase: "preparing", message: "准备生成请求" };
+    let lastLog = "";
+    let terminal = false;
+    const active = () => {
+      if (lifecycle.signal.aborted) throw new HttpError("生成已取消或超时", { status: 400, code: "cancelled" });
+    };
+    const emit = (event) => {
+      if (!streamed || res.destroyed || res.writableEnded) return;
+      // 进度是可丢弃快照；慢客户端不能使心跳持续堆积。结果不走这个分支。
+      if (res.writableNeedDrain) return;
+      res.write(`${JSON.stringify(event)}\n`);
+    };
+    const onProgress = (event = {}) => {
+      if (terminal || lifecycle.signal.aborted) return;
+      lastProgress = { ...event, phase: String(event.phase || "waiting"), message: String(event.message || "等待模型输出") };
+      emit({ ...lastProgress, type: "progress", engine, step, elapsedMs: Date.now() - startedAt, at: new Date().toISOString() });
+      const key = `${lastProgress.phase}:${lastProgress.promptId || ""}:${lastProgress.nodeId || ""}:${lastProgress.queuePosition ?? ""}`;
+      if (lastLog !== key) {
+        lastLog = key;
+        logger.info(`漫剧生成进度 ${id} step=${step} engine=${engine} phase=${lastProgress.phase} elapsedMs=${Date.now() - startedAt}`);
+      }
+    };
+    if (streamed) {
+      res.status(200);
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store, no-transform");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders();
+    }
+    const heartbeat = streamed ? setInterval(() => {
+      if (terminal || lifecycle.signal.aborted) return;
+      emit({ ...lastProgress, type: "progress", engine, step, heartbeat: true, elapsedMs: Date.now() - startedAt, at: new Date().toISOString() });
+    }, 5000) : null;
+    heartbeat?.unref?.();
+    // 客户端总预算 10 分钟；即便模型/历史端点挂住，也要终止这一次请求。
+    const deadline = AbortSignal.timeout(590000);
+    const signal = AbortSignal.any([lifecycle.signal, deadline]);
+    const generation = { cloud, engine, signal, onProgress };
+    const persistGenerated = async (patch) => {
+      active();
+      signal.throwIfAborted();
+      onProgress({ phase: "saving", message: "正在保存生成结果" });
+      return dramas.update(id, patch);
+    };
+    const finish = (data) => {
+      active();
+      onProgress({ phase: "completed", message: "生成完成，结果已保存" });
+      terminal = true;
+      if (streamed) res.end(`${JSON.stringify({ type: "result", data })}\n`);
+      else res.json(data);
+    };
+    generatingDramas.add(id);
+    try {
+      active();
+      onProgress({ phase: "preparing", message: engine === "local" ? "准备本地模型生成，正在连接 ComfyUI" : "准备云端模型生成" });
+      if (body.incremental === true) {
+        const result = await generateDramaUnit({ id, body, project, dramas, dramaAi, idea, style, music, generation, persist: persistGenerated });
+        if (result) {
+          finish(result);
+          return;
+        }
+      }
+      if (step === "novel") {
+        const data = await dramaAi.novel({ idea, chapterCount: body.chapterCount, style, ...generation });
+        // 按 seq 合并：已经写了正文的章节不能被一次重新生成抹掉。
+        const bySeq = new Map(project.chapters.map((chapter) => [chapter.seq, chapter]));
+        for (const chapter of data.chapters) {
+          const existing = bySeq.get(chapter.seq);
+          bySeq.set(chapter.seq, existing ? { ...existing, ...chapter, id: existing.id, content: existing.content, h3Plan: existing.h3Plan, status: existing.content ? "written" : chapter.status } : chapter);
+        }
+        const chapters = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+        const updated = await persistGenerated({
+          name: (project.name === "未命名漫剧" || !project.name) && data.title ? data.title : project.name,
+          synopsis: data.synopsis || data.premise || project.synopsis,
+          chapters,
+          settings: { ...project.settings, style: project.settings.style || style },
+          pipeline: { stage: "章节已就绪", note: `共 ${chapters.length} 章`, updatedAt: new Date().toISOString() },
+        });
+        finish({ project: updated, novel: data });
+        return;
+      }
+      if (step === "chapters") {
+        const list = await dramaAi.chapters({ idea, synopsis: project.synopsis, chapterCount: body.chapterCount, style, ...generation });
+        const bySeq = new Map(project.chapters.map((chapter) => [chapter.seq, chapter]));
+        for (const chapter of list) {
+          const existing = bySeq.get(chapter.seq);
+          bySeq.set(chapter.seq, existing ? { ...existing, ...chapter, id: existing.id, content: existing.content, h3Plan: existing.h3Plan, status: existing.content ? "written" : chapter.status } : chapter);
+        }
+        const chapters = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+        const updated = await persistGenerated({ chapters, pipeline: { stage: "章节已就绪", note: `共 ${chapters.length} 章`, updatedAt: new Date().toISOString() } });
+        finish({ project: updated, chapters });
+        return;
+      }
+      if (step === "write") {
+        const target = body.chapterId
+          ? project.chapters.find((chapter) => chapter.id === body.chapterId)
+          : project.chapters.find((chapter) => chapter.outline && !chapter.content);
+        if (!target) throw new HttpError("没有待写的章节（都写完了，或章纲还空着）", { status: 400, code: "drama_no_pending_chapter" });
+        if (!target.outline && !target.content) throw new HttpError("这一章还没有章纲，先生成章节骨架", { status: 400, code: "drama_outline_required" });
+        const content = await dramaAi.chapterContent({
+          idea,
+          synopsis: project.synopsis,
+          chapter: target,
+          context: dramas.chapterContext(id, target.id),
+          targetWords: body.targetWords,
+          ...generation,
+        });
+        const chapters = project.chapters.map((chapter) => (chapter.id === target.id ? { ...chapter, content, status: "written" } : chapter));
+        const updated = await persistGenerated({
+          chapters,
+          pipeline: { stage: "章节正文", note: `第${target.seq}章已完成`, updatedAt: new Date().toISOString() },
+        });
+        finish({ project: updated, chapter: chapters.find((chapter) => chapter.id === target.id) });
+        return;
+      }
+      if (step === "h3plan") {
+        const target = body.chapterId
+          ? project.chapters.find((chapter) => chapter.id === body.chapterId)
+          : project.chapters.find((chapter) => (chapter.content || chapter.outline) && !chapter.h3Plan?.length);
+        if (!target) throw new HttpError("没有待生成 H3 的章节，请先填写故事或选择章节", { status: 400, code: "drama_no_pending_chapter" });
+        const plan = await dramaAi.h3Plan({ chapter: target, assets: project.assets, style, maxShotSeconds: body.maxShotSeconds || project.settings.maxShotSeconds, targetShotCount: body.targetShotCount, musicEnabled: music, ...generation });
+        const chapters = project.chapters.map((chapter) => chapter.id === target.id ? { ...chapter, h3Plan: plan.shots } : chapter);
+        const updated = await persistGenerated({ chapters, pipeline: { stage: "H3 提示词已就绪", note: `第${target.seq}章 ${plan.shots.length} 段；下一步直接生成分镜，无额外模型调用`, updatedAt: new Date().toISOString() } });
+        finish({ project: updated, planned: plan.shots.length, chapter: updated.chapters.find((chapter) => chapter.id === target.id) });
+        return;
+      }
+      if (step === "storyboard") {
+        const target = body.chapterId
+          ? project.chapters.find((chapter) => chapter.id === body.chapterId)
+          : project.chapters.find((chapter) => (chapter.content || chapter.outline) && !project.shots.some((shot) => shot.chapterId === chapter.id));
+        if (!target) throw new HttpError("没有待拆解分镜的章节（先写正文，或指定 chapterId）", { status: 400, code: "drama_no_pending_chapter" });
+        if (target.h3Generation?.done === false) throw new HttpError("本章 H3 草案尚未生成完成，请继续生成后再落地分镜", { status: 400, code: "drama_h3_plan_incomplete" });
+        if (target.h3Plan?.length && body.legacy !== true) {
+          if (target.h3Plan.some((shot) => !isCompleteH3Prompt(shot.h3Prompt) || !String(shot.positive || "").trim())) throw new HttpError("H3 草案缺少完整六段提示词或首帧描述，请补齐后生成分镜", { status: 400, code: "drama_h3_plan_incomplete" });
+          onProgress({ phase: "parsing", message: "正在将 H3 提示词草案转换为分镜，无额外模型调用" });
+          const others = project.shots.filter((shot) => shot.chapterId !== target.id);
+          const previous = project.shots.filter((shot) => shot.chapterId === target.id);
+          const byId = new Map(previous.map((shot) => [shot.id, shot]));
+          const used = new Set(others.map((shot) => shot.id));
+          const converted = target.h3Plan.map((draft, index) => {
+            const baseId = `${target.id}-h3-${index + 1}`.slice(0, 58);
+            let shotId = baseId;
+            for (let suffix = 1; used.has(shotId); suffix++) shotId = `${baseId}-${suffix}`;
+            used.add(shotId);
+            const old = byId.get(shotId);
+            // 同一草案重复落地保持媒体；真正改过的镜头不得套用旧视频。
+            const same = old && old.positive === draft.positive && old.duration === draft.duration && JSON.stringify(old.refs) === JSON.stringify(draft.refs) && JSON.stringify(old.h3Prompt) === JSON.stringify(draft.h3Prompt);
+            return { ...draft, id: shotId, chapterId: target.id, seq: index + 1, ...(same ? { imageStorageKey: old.imageStorageKey, imageUrl: old.imageUrl, videoStorageKey: old.videoStorageKey, videoUrl: old.videoUrl, status: old.status } : { imageStorageKey: "", imageUrl: "", videoStorageKey: "", videoUrl: "", status: "idle" }) };
+          });
+          // 草案是整章唯一来源，重复点击不追加副本；append仅供旧模型链使用。
+          const chapters = project.chapters.map((chapter) => chapter.id === target.id ? { ...chapter, status: "storyboarded" } : chapter);
+          const updated = await persistGenerated({ chapters, shots: [...others, ...converted], pipeline: { stage: "分镜已就绪", note: `第${target.seq}章 ${converted.length} 镜，由 H3 草案直接生成`, updatedAt: new Date().toISOString() } });
+          finish({ project: updated, board: { chapterId: target.id, shots: converted, characters: [], scenes: [], props: [] } });
+          return;
+        }
+        if (body.legacy !== true) throw new HttpError("请先生成素材，再生成本章 H3 提示词，然后生成分镜", { status: 400, code: "drama_h3_plan_required" });
+        const board = await dramaAi.storyboard({
+          chapter: target,
+          context: dramas.chapterContext(id, target.id),
+          style: project.settings.style,
+          maxShotSeconds: body.maxShotSeconds || project.settings.maxShotSeconds,
+          targetShotCount: body.targetShotCount,
+          musicEnabled: music,
+          ...generation,
+        });
+        // 断续生成：append=true 时接在已有镜头后面（同一章还能再补几镜），
+        // 否则整章替换——重排时旧镜头位置全变了，留着只会串戏。
+        const others = project.shots.filter((shot) => shot.chapterId !== target.id);
+        const previous = body.append ? project.shots.filter((shot) => shot.chapterId === target.id) : [];
+        const appendBase = previous.length ? Math.max(...previous.map((shot) => shot.seq)) : 0;
+        const shots = [...others, ...previous, ...board.shots.map((shot, index) => ({ ...shot, seq: appendBase + index + 1 }))];
+        const chapters = project.chapters.map((chapter) =>
+          chapter.id === target.id
+            ? { ...chapter, status: "storyboarded", shotCount: shots.filter((shot) => shot.chapterId === target.id).length }
+            : chapter,
+        );
+        const updated = await persistGenerated({
+          chapters,
+          shots,
+          assets: mergeDramaAssets(project.assets, { characters: board.characters, scenes: board.scenes, props: board.props }),
+          pipeline: { stage: "分镜已就绪", note: `第${target.seq}章 ${board.shots.length} 镜`, updatedAt: new Date().toISOString() },
+        });
+        finish({ project: updated, board: { ...board, chapterId: target.id } });
+        return;
+      }
+      if (step === "assets") {
+        // 背景音乐开关决定要不要让模型给配乐提示词；关掉时素材库里不留空的 music 记录。
+        const data = await dramaAi.assets({ idea, synopsis: project.synopsis, chapters: project.chapters, style, ...generation, music });
+        const updated = await persistGenerated({
+          assets: mergeDramaAssets(project.assets, data),
+          pipeline: { stage: "素材已抽取", note: music ? "人物/场景/道具/配乐提示词已入库" : "人物/场景/道具提示词已入库（未配背景音乐）", updatedAt: new Date().toISOString() },
+        });
+        finish({ project: updated, assets: data });
+        return;
+      }
+      if (step === "locks") {
+        const lockSheet = await dramaAi.locks({ assets: project.assets, idea, synopsis: project.synopsis, style, musicEnabled: music, ...generation });
+        const updated = await persistGenerated({
+          locks: lockSheet,
+          pipeline: { stage: "锁定表已就绪", note: `${lockSheet.characters.length} 人 / ${lockSheet.scenes.length} 场景 / ${lockSheet.pictureOrder.length} 张参考图`, updatedAt: new Date().toISOString() },
+        });
+        finish({ project: updated, locks: lockSheet, audit: auditDramaProject(updated) });
+        return;
+      }
+      if (step === "h3") {
+        const shots = body.chapterId ? project.shots.filter((shot) => shot.chapterId === body.chapterId) : project.shots;
+        const result = await dramaAi.h3({ shots, locks: project.locks, style, musicEnabled: music, batchSize: body.batchSize, ...generation });
+        const compiled = new Map(result.results.filter((item) => item.h3Prompt).map((item) => [item.shotId, item.h3Prompt]));
+        const nextShots = project.shots.map((shot) => (compiled.has(shot.id) ? { ...shot, h3Prompt: compiled.get(shot.id) } : shot));
+        const updated = await persistGenerated({
+          shots: nextShots,
+          pipeline: { stage: "H3 提示词已编译", note: `${compiled.size}/${shots.length} 镜${result.missing.length ? `，${result.missing.length} 镜待补` : ""}`, updatedAt: new Date().toISOString() },
+        });
+        finish({ project: updated, compiled: compiled.size, missing: result.missing, audit: auditDramaProject(updated) });
+        return;
+      }
+      throw new HttpError(`不支持的生成步骤：${step}`, { status: 400, code: "drama_bad_step" });
+    } catch (error) {
+      terminal = true;
+      const failure = deadline.aborted
+        ? new HttpError("生成超时，请减少单次生成数量后重试", { status: 504, code: "drama_ai_timeout" })
+        : error instanceof HttpError ? error
+          : new HttpError(error?.message || "创作失败", { status: error?.status || 502, code: error?.code || "drama_ai_failed", details: error?.details });
+      logger.warn(`漫剧生成结束 ${id} step=${step} engine=${engine} code=${failure.code} elapsedMs=${Date.now() - startedAt}`);
+      if (!streamed) throw failure;
+      if (!res.destroyed && !res.writableEnded) {
+        res.end(`${JSON.stringify({ type: "error", error: { message: failure.message, code: failure.code, details: failure.details } })}\n`);
+      }
+    } finally {
+      generatingDramas.delete(id);
+      terminal = true;
+      if (heartbeat) clearInterval(heartbeat);
+      lifecycle.cleanup();
     }
   });
 
@@ -1638,7 +2123,8 @@ export async function createGatewayApp(overrides = {}) {
             : model.entry.label || model.entry.name,
           baseModel: model.entry.baseModel || null,
           baseModelLabel: model.entry.baseModelLabel || null,
-          imageInputs: imageInputCapacity(model.entry),
+          imageInputs: model.entry.id === LIP_SYNC_ID ? 1 : imageInputCapacity(model.entry),
+          ...(model.entry.id === LIP_SYNC_ID ? { lipSync: model.entry.lipSync } : {}),
           description: model.entry.description || "",
           variantModes: model.entry.variants ? Object.keys(model.entry.variants) : [],
           variantLabels: model.entry.variantLabels || {},
@@ -2651,7 +3137,69 @@ export async function createGatewayApp(overrides = {}) {
   });
 
 
+  // opt-in 图片后台协议：请求断开不取消；ID 在首个 await 前预留。
+  async function enqueueImageTask(req, res, editing) {
+    const body = req.body || {};
+    const id = body.task_id ?? randomId("image_");
+    if (typeof id !== "string" || !/^image_[a-zA-Z0-9_-]{1,100}$/.test(id)) {
+      throw new HttpError("图片任务 ID 无效", { status: 400, code: "invalid_task_id" });
+    }
+    const kind = editing ? "image_edit" : "image_generation";
+    const existing = tasks.get(id);
+    if (existing) {
+      if (existing.kind !== kind) throw new HttpError("任务 ID 已被其他类型使用", { status: 409, code: "task_id_conflict" });
+      await tasks.persistNow();
+      if (!res.destroyed) res.status(202).json(taskResponse(req, existing));
+      return;
+    }
+    const task = tasks.create({ id, object: "image", kind, model: body.model });
+    // 整个准备过程在后台运行，multipart 已读入内存，不依赖请求生命周期。
+    tasks.enqueue(task, async (_task, onProgress, signal) => {
+      signal.throwIfAborted();
+      await reloadRegistryAndSnapshot();
+      signal.throwIfAborted();
+      const baseEntry = requireModel(registry, setup, body.model, "image");
+      const files = editing ? imageFilesFrom(req.files || []) : [];
+      if (editing && !files.length) throw new HttpError("图片编辑请求缺少参考图", { status: 400, code: "missing_input_image" });
+      const mode = String(body.mode || body.imageMode || "").trim() || (editing && baseEntry.variants ? Object.keys(baseEntry.variants)[0] : "");
+      if (editing && baseEntry.variants && !baseEntry.variants[mode]) throw new HttpError("不支持的图片编辑模式", { status: 400, code: "unsupported_image_mode" });
+      requireWorkflowMode(setup, baseEntry, mode);
+      if (editing && baseEntry.id === "image-qwen21") {
+        if (["inpaint", "remove"].includes(mode) && files.length !== 2) throw new HttpError("局部重绘需要原图和蒙版", { status: 400, code: "invalid_inpaint_media" });
+        if (mode === "edit" && files.length > 3) throw new HttpError("Qwen 多图编辑最多 3 张参考图", { status: 400, code: "too_many_reference_images" });
+        if (mode === "outpaint" && files.length !== 1) throw new HttpError("扩图需要 1 张原图", { status: 400, code: "invalid_outpaint_media" });
+      }
+      const entry = mode ? registry.resolveForMode(baseEntry, mode) : baseEntry;
+      if (body.background && !entry.bindings?.background && !entry.backgroundPrompt) throw new HttpError("工作流不支持透明背景", { status: 400, code: "unsupported_background" });
+      const qwenEdit = editing && baseEntry.id === "image-qwen21" && mode === "edit" && files.length > 1;
+      const orderedFiles = qwenEdit ? reorderQwenEditFiles(files) : files;
+      const prompt = qwenEdit ? reorderQwenEditPrompt(body.prompt, files.length) : editing && baseEntry.id === "image-qwen21" ? body.prompt : stripImageLabelPreamble(body.prompt);
+      const uploadedImages = [];
+      for (const file of orderedFiles) {
+        signal.throwIfAborted();
+        uploadedImages.push(...await uploadImages(comfy, [file]));
+        signal.throwIfAborted();
+      }
+      const params = parseParams(body.params);
+      if (mode === "outpaint" && Number.isFinite(Number(params.megapixels))) params.megapixels = Math.max(0.1, Math.min(Number(params.megapixels), config.outpaintMaxMegapixels));
+      const context = buildContext({ prompt: applyBackgroundPrompt(prompt, body.background, entry), negative: body.negative, size: body.size,
+        count: editing && ["inpaint", "outpaint", "remove"].includes(mode) ? 1 : body.n ?? body.count,
+        quality: body.quality, background: body.background, mode, images: orderedFiles, uploadedImages, params, presets: baseEntry.presets });
+      if (baseEntry.id.startsWith("image-moss-")) applyMossLayoutPrompt(context);
+      signal.throwIfAborted();
+      const result = await runImage({ entry, context, comfy, signal, onProgress, requestId: id, logger,
+        timeoutMs: config.requestTimeoutMs, pollIntervalMs: config.pollIntervalMs,
+        loraCatalog: setup.loraNames(), modelAliasFor: setup.modelAliasFor, loaderSpecs: setup.modelLoaderSpecs?.(), readLocalOutput });
+      signal.throwIfAborted();
+      return { images: result.files, usedSeed: result.usedSeed, promptId: result.promptId };
+    });
+    await tasks.persistNow();
+    if (!res.destroyed) res.status(202).json(taskResponse(req, task));
+  }
+
+  app.get("/v1/images/tasks/capabilities", (_req, res) => res.json({ async: true, version: 1 }));
   app.post("/v1/images/generations", async (req, res) => {
+    if (req.body?.async === true || req.body?.async === "true") return enqueueImageTask(req, res, false);
     await reloadRegistryAndSnapshot();
     const body = req.body || {};
     const baseEntry = requireModel(registry, setup, body.model, "image");
@@ -2772,131 +3320,141 @@ export async function createGatewayApp(overrides = {}) {
     res.json({ created: Math.floor(Date.now() / 1000), data, seed: result.usedSeed ?? null });
   });
 
-  app.post("/v1/3d/generations", upload.any(), async (req, res) => {
-    await reloadRegistryAndSnapshot();
+  async function generate3d(req, res, scene = false) {
     const body = req.body || {};
-    const entry = registry.resolve("image-idol-3d");
-    if (!entry) throw new HttpError("3D 工作流未注册", { status: 500, code: "missing_3d_workflow" });
+    const asyncRequest = body.async === true || body.async === "true";
+    const kind = scene ? "scene3d" : "model3d";
+    const taskId = asyncRequest ? body.task_id || randomId("model3d_") : null;
+    if (asyncRequest) {
+      if (typeof taskId !== "string" || !/^model3d_[a-zA-Z0-9_-]{1,100}$/.test(taskId)) {
+        throw new HttpError("3D 任务 ID 必须为 model3d_ 加字母、数字、下划线或连字符", { status: 400, code: "invalid_task_id" });
+      }
+      const existing = tasks.get(taskId);
+      if (existing) {
+        if (existing.kind !== kind) throw new HttpError("任务 ID 已被其他类型使用", { status: 409, code: "task_id_conflict" });
+        await tasks.persistNow();
+        res.status(202).json(taskResponse(req, existing));
+        return;
+      }
+    }
+    const workflowId = scene ? "image-moge-scene" : "image-idol-3d";
+    let entry;
     const files = imageFilesFrom(req.files || []);
-    if (!files.length) throw new HttpError("3D 生成缺少输入图片", { status: 400, code: "missing_input_image" });
-    const uploadedImages = await uploadImages(comfy, [files[0]]);
+    if (!files.length) throw new HttpError(scene ? "场景建3D 缺少输入图片" : "3D 生成缺少输入图片", { status: 400, code: "missing_input_image" });
     const params = parseParams(body.params);
-    params.idolMode = String(body.mode || params.idolMode || "synthetic").toLowerCase() === "real" ? "real" : "synthetic";
-    const seed = Number(body.seed);
-    if (Number.isFinite(seed) && seed > 0) params.seed = Math.trunc(seed);
-    const gaussians = Number(body.num_gaussians ?? body.numGaussians);
-    if (Number.isFinite(gaussians)) params.numGaussians = Math.max(32768, Math.min(1048576, Math.trunc(gaussians)));
-    const context = buildContext({ images: [files[0]], uploadedImages, params, mode: params.idolMode });
-    const abort = abortOnDisconnect(req, res, registerActiveRequest);
-    let result;
+    if (scene) {
+      const resolution = Number(body.resolution ?? params.mogeResolution);
+      if (Number.isFinite(resolution)) params.mogeResolution = Math.max(0, Math.min(9, Math.trunc(resolution)));
+      const decimation = Number(body.decimation ?? params.mogeDecimation);
+      if (Number.isFinite(decimation)) params.mogeDecimation = Math.max(1, Math.min(8, Math.trunc(decimation)));
+    } else {
+      params.idolMode = String(body.mode || params.idolMode || "synthetic").toLowerCase() === "real" ? "real" : "synthetic";
+      const seed = Number(body.seed);
+      if (Number.isFinite(seed) && seed > 0) params.seed = Math.trunc(seed);
+      const gaussians = Number(body.num_gaussians ?? body.numGaussians);
+      if (Number.isFinite(gaussians)) params.numGaussians = Math.max(32768, Math.min(1048576, Math.trunc(gaussians)));
+    }
+    let task = null;
+    if (asyncRequest) {
+      // 首次 await 前预留，注册表扫描和上传期间同样可以停止。
+      task = tasks.create({ id: taskId, object: "model3d", kind, model: workflowId, request: { kind, params } });
+    }
+    let context;
     try {
-      result = await runWorkflow({
-        entry,
-        context,
-        comfy,
-        timeoutMs: config.requestTimeoutMs,
-        pollIntervalMs: config.pollIntervalMs,
-        signal: abort.signal,
-        requestId: req.id,
-        logger,
-        loraCatalog: setup.loraNames(),
-        modelAliasFor: setup.modelAliasFor,
-        loaderSpecs: setup.modelLoaderSpecs?.(),
-        readLocalOutput,
-      });
+      await reloadRegistryAndSnapshot();
+      entry = registry.resolve(workflowId);
+      if (!entry) throw new HttpError(scene ? "MoGe 场景工作流未注册" : "3D 工作流未注册", { status: 500, code: scene ? "missing_scene_workflow" : "missing_3d_workflow" });
+      if (task?.status === "cancelled") {
+        await tasks.persistNow();
+        if (!res.destroyed) res.status(202).json(taskResponse(req, task));
+        return;
+      }
+      const uploadedImages = await uploadImages(comfy, [files[0]]);
+      if (task) {
+        if (task.status !== "queued") {
+          await tasks.persistNow();
+          if (!res.destroyed) res.status(202).json(taskResponse(req, task));
+          return;
+        }
+        task.request.image = uploadedImages[0]?.name;
+      }
+      context = buildContext({ images: [files[0]], uploadedImages, params, ...(scene ? {} : { mode: params.idolMode }) });
+    } catch (error) {
+      if (task?.status === "queued") {
+        task.status = "failed";
+        task.error = error?.message || String(error);
+        task.completedAt = task.updatedAt = nowIso();
+        await tasks.persistNow();
+      }
+      throw error;
+    }
+    const run = async (_task, onProgress, signal) => {
+      let result;
+      try {
+        result = await runWorkflow({
+          entry, context, comfy,
+          timeoutMs: config.requestTimeoutMs,
+          pollIntervalMs: config.pollIntervalMs,
+          signal, onProgress,
+          requestId: req.id, logger,
+          loraCatalog: setup.loraNames(),
+          modelAliasFor: setup.modelAliasFor,
+          loaderSpecs: setup.modelLoaderSpecs?.(),
+          readLocalOutput,
+        });
+      } catch (error) {
+        const failureText = `${error?.message || ""} ${typeof error?.details === "string" ? error.details : JSON.stringify(error?.details || "")}`;
+        if (!scene && /mask is empty|no object found/i.test(failureText)) {
+          throw new HttpError("没有检测到可分离的主体：图片转3D 只适合单个物体；场景或三视图请先裁出一张主体图再试。", { status: 422, code: "no_3d_subject" });
+        }
+        throw error;
+      }
+      const model = result.files.find((file) => (scene ? /\.(glb|gltf)$/i : /\.(ply|spz|ksplat|splat)$/i).test(file.filename));
+      if (!model) throw new HttpError(scene ? "MoGe 没有返回网格文件" : "3D 工作流没有返回模型文件", { status: 502, code: scene ? "no_scene_mesh" : "no_3d_output", details: result.files.map((file) => file.filename) });
+      const video = result.files.find((file) => /\.(mp4|webm|mov)$/i.test(file.filename) || /^video\//i.test(file.mimeType));
+      const preview = scene
+        ? result.files.find((file) => /\.(png|jpe?g|webp)$/i.test(file.filename) && /render/i.test(file.filename)) || result.files.find((file) => /^image\//i.test(file.mimeType))
+        : result.files.find((file) => file !== video && file !== model && /^image\//i.test(file.mimeType));
+      const depth = scene ? result.files.find((file) => /\.(png|jpe?g|webp)$/i.test(file.filename) && /depth/i.test(file.filename)) : null;
+      logger.info(`3d ${entry.name} -> ${result.promptId} ${req.id}`);
+      return {
+        promptId: result.promptId,
+        artifacts: { model, preview: preview || null, ...(scene ? { depth: depth || null } : { video: video || null }) },
+        result: {
+          created: Math.floor(Date.now() / 1000),
+          prompt_id: result.promptId,
+          ...(scene ? { resolution: params.mogeResolution ?? 6, model: { format: "glb" } } : { seed: result.usedSeed ?? null, mode: params.idolMode }),
+        },
+      };
+    };
+    if (task) {
+      tasks.enqueue(task, run);
+      await tasks.persistNow();
+      if (!res.destroyed) res.status(202).json(taskResponse(req, task));
+      return;
+    }
+    const abort = abortOnDisconnect(req, res, registerActiveRequest);
+    let output;
+    try {
+      output = await run(null, null, abort.signal);
     } catch (error) {
       if (abort.signal.aborted) {
         logger.info(`3d ${entry.name} 请求被客户端中断 ${req.id}`);
         return;
       }
-      const failureText = `${error?.message || ""} ${typeof error?.details === "string" ? error.details : JSON.stringify(error?.details || "")}`;
-      if (/mask is empty|no object found/i.test(failureText)) {
-        throw new HttpError("没有检测到可分离的主体：图片转3D 只适合单个物体；场景或三视图请先裁出一张主体图再试。", { status: 422, code: "no_3d_subject" });
-      }
       throw error;
     } finally {
       abort.cleanup();
     }
-    const video = result.files.find((file) => /\.(mp4|webm|mov)$/i.test(file.filename) || /^video\//i.test(file.mimeType));
-    const model = result.files.find((file) => /\.(ply|spz|ksplat|splat)$/i.test(file.filename));
-    const preview = result.files.find((file) => file !== video && file !== model && /^image\//i.test(file.mimeType));
-    if (!model) throw new HttpError("3D 工作流没有返回模型文件", { status: 502, code: "no_3d_output", details: result.files.map((file) => file.filename) });
-    const savedModel = await tasks.saveOutput(randomId("model3d_"), model.buffer, extFromMime(model.mimeType, model.filename, "ply"));
-    const savedVideo = video ? await tasks.saveOutput(randomId("model3d_"), video.buffer, extFromMime(video.mimeType, video.filename, "mp4")) : null;
-    const savedPreview = preview ? await tasks.saveOutput(randomId("model3d_"), preview.buffer, extFromMime(preview.mimeType, preview.filename, "png")) : null;
-    logger.info(`3d ${entry.name} seed=${result.usedSeed ?? "-"} -> ${result.promptId} mode=${params.idolMode} ${req.id}`);
-    res.json({
-      created: Math.floor(Date.now() / 1000),
-      prompt_id: result.promptId,
-      seed: result.usedSeed ?? null,
-      mode: params.idolMode,
-      model: { url: absoluteTaskUrl(config, req, savedModel.url), bytes: savedModel.bytes, filename: model.filename },
-      video: savedVideo ? { url: absoluteTaskUrl(config, req, savedVideo.url), bytes: savedVideo.bytes, filename: video.filename } : null,
-      preview: savedPreview ? { url: absoluteTaskUrl(config, req, savedPreview.url), bytes: savedPreview.bytes, filename: preview.filename } : null,
-    });
-  });
+    const saved = await tasks.saveResult(randomId(`${kind}_`), output);
+    res.json(resultResponse(req, saved.result));
+  }
 
-  app.post("/v1/3d/scenes", upload.any(), async (req, res) => {
-    await reloadRegistryAndSnapshot();
-    const body = req.body || {};
-    const entry = registry.resolve("image-moge-scene");
-    if (!entry) throw new HttpError("MoGe 场景工作流未注册", { status: 500, code: "missing_scene_workflow" });
-    const files = imageFilesFrom(req.files || []);
-    if (!files.length) throw new HttpError("场景建3D 缺少输入图片", { status: 400, code: "missing_input_image" });
-    const uploadedImages = await uploadImages(comfy, [files[0]]);
-    const params = parseParams(body.params);
-    const resolution = Number(body.resolution ?? params.mogeResolution);
-    if (Number.isFinite(resolution)) params.mogeResolution = Math.max(0, Math.min(9, Math.trunc(resolution)));
-    const decimation = Number(body.decimation ?? params.mogeDecimation);
-    if (Number.isFinite(decimation)) params.mogeDecimation = Math.max(1, Math.min(8, Math.trunc(decimation)));
-    const context = buildContext({ images: [files[0]], uploadedImages, params });
-    const abort = abortOnDisconnect(req, res, registerActiveRequest);
-    let result;
-    try {
-      result = await runWorkflow({
-        entry,
-        context,
-        comfy,
-        timeoutMs: config.requestTimeoutMs,
-        pollIntervalMs: config.pollIntervalMs,
-        signal: abort.signal,
-        requestId: req.id,
-        logger,
-        loraCatalog: setup.loraNames(),
-        modelAliasFor: setup.modelAliasFor,
-        loaderSpecs: setup.modelLoaderSpecs?.(),
-        readLocalOutput,
-      });
-    } catch (error) {
-      if (abort.signal.aborted) {
-        logger.info(`3d scene ${entry.name} 请求被客户端中断 ${req.id}`);
-        return;
-      }
-      throw error;
-    } finally {
-      abort.cleanup();
-    }
-    const model = result.files.find((file) => /\.(glb|gltf)$/i.test(file.filename));
-    const preview =
-      result.files.find((file) => /\.(png|jpe?g|webp)$/i.test(file.filename) && /render/i.test(file.filename)) ||
-      result.files.find((file) => /^image\//i.test(file.mimeType));
-    const depth = result.files.find((file) => /\.(png|jpe?g|webp)$/i.test(file.filename) && /depth/i.test(file.filename));
-    if (!model) throw new HttpError("MoGe 没有返回网格文件", { status: 502, code: "no_scene_mesh", details: result.files.map((file) => file.filename) });
-    const savedModel = await tasks.saveOutput(randomId("scene3d_"), model.buffer, extFromMime(model.mimeType, model.filename, "glb"));
-    const savedPreview = preview ? await tasks.saveOutput(randomId("scene3d_"), preview.buffer, extFromMime(preview.mimeType, preview.filename, "png")) : null;
-    const savedDepth = depth ? await tasks.saveOutput(randomId("scene3d_"), depth.buffer, extFromMime(depth.mimeType, depth.filename, "png")) : null;
-    logger.info(`3d scene ${entry.name} -> ${result.promptId} res=${params.mogeResolution ?? 6} ${req.id}`);
-    res.json({
-      created: Math.floor(Date.now() / 1000),
-      prompt_id: result.promptId,
-      resolution: params.mogeResolution ?? 6,
-      model: { url: absoluteTaskUrl(config, req, savedModel.url), bytes: savedModel.bytes, filename: model.filename, format: "glb" },
-      preview: savedPreview ? { url: absoluteTaskUrl(config, req, savedPreview.url), bytes: savedPreview.bytes, filename: preview.filename } : null,
-      depth: savedDepth ? { url: absoluteTaskUrl(config, req, savedDepth.url), bytes: savedDepth.bytes, filename: depth.filename } : null,
-    });
-  });
+  app.post("/v1/3d/generations", upload.any(), (req, res) => generate3d(req, res));
+  app.post("/v1/3d/scenes", upload.any(), (req, res) => generate3d(req, res, true));
 
   app.post("/v1/images/edits", upload.any(), async (req, res) => {
+    if (req.body?.async === true || req.body?.async === "true") return enqueueImageTask(req, res, true);
     await reloadRegistryAndSnapshot();
     const body = req.body || {};
     const entry = requireModel(registry, setup, body.model, "image");
@@ -3016,6 +3574,68 @@ export async function createGatewayApp(overrides = {}) {
       } finally {
         abort.cleanup();
       }
+      return;
+    }
+    if (body.async === true || body.async === "true") {
+      const id = body.task_id ?? randomId("optimize_");
+      if (typeof id !== "string" || !/^optimize_[a-zA-Z0-9_-]{1,100}$/.test(id)) {
+        throw new HttpError("提示词任务 ID 必须为 optimize_ 加字母、数字、下划线或连字符", { status: 400, code: "invalid_task_id" });
+      }
+      const existing = tasks.get(id);
+      if (existing) {
+        if (existing.kind !== "prompt_optimization") throw new HttpError("任务 ID 已被其他类型使用", { status: 409, code: "task_id_conflict" });
+        await tasks.persistNow();
+        res.status(202).json(taskResponse(req, existing));
+        return;
+      }
+      // 首次 await 前占用 ID；输入、图片和密钥只留在执行闭包，不进入任务快照。
+      const task = tasks.create({ id, object: "prompt_optimization", kind: "prompt_optimization" });
+      const files = orderedPromptImages(req.files || []);
+      tasks.enqueue(task, async (_task, onProgress, signal) => {
+        try {
+          signal.throwIfAborted();
+          const useCloud = String(body.engine || "").toLowerCase() === "cloud";
+          const uploadedImages = [];
+          if (!useCloud) {
+            for (const file of files) {
+              signal.throwIfAborted();
+              const form = new FormData();
+              form.append("image", new Blob([file.buffer], { type: file.mimetype || "image/png" }), uniqueFileName(file.originalname || "input.png"));
+              form.append("overwrite", "true");
+              // uploadImage 旧接口不接收 signal；这里用同一客户端的可取消传输，避免影响其它上传入口。
+              const uploaded = await comfy.request("/upload/image", { method: "POST", body: form, signal, timeout: Math.min(config.requestTimeoutMs, 120000) });
+              signal.throwIfAborted();
+              if (!uploaded?.name) throw new HttpError("参考图片上传失败", { status: 502, code: "upload_failed" });
+              uploadedImages.push(uploaded);
+            }
+          }
+          signal.throwIfAborted();
+          onProgress(0.05);
+          const result = await promptOptimizer.optimize({
+            prompt: body.prompt,
+            mode: body.mode,
+            duration: body.duration ?? body.seconds,
+            referenceNote: body.referenceNote ?? body.reference_note,
+            language: body.language,
+            uploadedImages,
+            cloudImages: useCloud ? files.map((file) => `data:${file.mimetype || "image/png"};base64,${file.buffer.toString("base64")}`) : [],
+            imageCount: files.length,
+            signal,
+            onProgress,
+            engine: body.engine,
+            cloud: { baseUrl: body.cloudBaseUrl, apiKey: body.cloudApiKey, model: body.cloudModel, apiFormat: body.cloudApiFormat || "openai" },
+          });
+          signal.throwIfAborted();
+          return { prompt: result.prompt, mode: result.mode, duration: result.duration };
+        } catch (error) {
+          if (error?.code === "prompt_optimize_cancel_failed") throw error;
+          if (signal.aborted) throw new HttpError("任务已取消", { code: "cancelled" });
+          // 上游异常可能回显密钥、输入或 base64，持久任务只保存固定错误信息。
+          throw new HttpError("提示词优化失败，请检查输入、模型和服务配置", { status: 502, code: "prompt_optimize_failed" });
+        }
+      });
+      await tasks.persistNow();
+      res.status(202).json(taskResponse(req, task));
       return;
     }
     const files = orderedPromptImages(req.files || []);
@@ -3291,16 +3911,45 @@ export async function createGatewayApp(overrides = {}) {
     res.json({ id: task.id, object: "video", status: "queued", progress: 0, created_at: Math.floor(Date.now() / 1000) });
   });
 
-  app.post("/v1/videos", creationVideoUpload.any(), async (req, res) => {
-    await reloadRegistryAndSnapshot();
+  app.get("/v1/videos/capabilities", (_req, res) => res.json({ clientTaskId: true, lipSync: 1 }));
+
+  const submitVideoRequest = async (req, res) => {
     const body = req.body || {};
+    let reserved = null;
+    if (body.task_id !== undefined) {
+      if (typeof body.task_id !== "string" || !/^video_[a-zA-Z0-9_-]{1,100}$/.test(body.task_id)) throw new HttpError("视频任务 ID 无效", { status: 400, code: "invalid_task_id" });
+      const existing = tasks.get(body.task_id);
+      if (existing) {
+        if ((existing.kind || existing.object) !== "video") throw new HttpError("任务 ID 已被其他类型使用", { status: 409, code: "task_id_conflict" });
+        await tasks.persistNow({ strict: true });
+        res.status(202).json(taskResponse(req, existing));
+        return;
+      }
+      // 首个 await 前预留；重复提交、准备期取消均引用同一任务，不重复采样。
+      reserved = tasks.create({ id: body.task_id, model: body.model });
+    }
+    try {
+    if (reserved) await tasks.persistNow({ strict: true });
+    await reloadRegistryAndSnapshot();
     const entry = requireModel(registry, setup, body.model, "video");
     const easyMedia = h3EasyBinding(entry);
     const easyFiles = easyMedia ? h3EasyUploadFiles(req.files || []) : null;
-    const files = easyFiles ? easyFiles.uploadedImages : orderedVideoFiles(req.files || []);
-    const videoFiles = easyFiles ? easyFiles.uploadedVideos : orderedVideoRefFiles(req.files || []);
-    const audioFiles = easyFiles ? easyFiles.uploadedAudios : orderedAudioRefFiles(req.files || []);
-    const extraParams = parseParams(body.params);
+    const hyperflow = entry.id === HOME_VIDEO_WORKFLOW;
+    const lipSync = entry.id === LIP_SYNC_ID;
+    const lipFiles = lipSync ? lipSyncUploadFiles(req.files || []) : null;
+    const mediaOptions = { preserveAll: hyperflow };
+    const files = lipFiles ? lipFiles.images : easyFiles ? easyFiles.uploadedImages : orderedVideoFiles(req.files || [], mediaOptions);
+    const videoFiles = lipFiles ? lipFiles.videos : easyFiles ? easyFiles.uploadedVideos : orderedVideoRefFiles(req.files || [], mediaOptions);
+    const audioFiles = lipFiles ? lipFiles.audios : easyFiles ? easyFiles.uploadedAudios : orderedAudioRefFiles(req.files || [], mediaOptions);
+    if (hyperflow && (req.files || []).some((file) => !files.includes(file) && !videoFiles.includes(file) && !audioFiles.includes(file))) {
+      throw new HttpError("Hyperflow 不支持该附件字段，请使用 image[]、video[]、audio[] 或首尾帧字段", { status: 400, code: "unsupported_video_media" });
+    }
+    if (hyperflow && [...files.map((file) => [file, "image"]), ...videoFiles.map((file) => [file, "video"]), ...audioFiles.map((file) => [file, "audio"])].some(([file, kind]) => !String(file.mimetype || "").startsWith(`${kind}/`))) {
+      throw new HttpError("附件类型与图片、视频或音频字段不匹配", { status: 400, code: "unsupported_video_media" });
+    }
+    const lipSyncRequest = lipSync ? await validateLipSyncRequest({ body, files: req.files || [], comfyDir: config.comfyDir || resources.comfyRoot?.() || "", hasNodeClass: setup.hasNodeClass?.bind(setup) }) : null;
+    for (const warning of lipSyncRequest?.warnings || []) logger.warn(warning);
+    const extraParams = lipSyncRequest ? lipSyncRequest.params : parseParams(body.params);
     if (easyMedia) {
       h3EasyReferences({ ...easyFiles, params: extraParams }, easyMedia);
       const missing = missingNodeClasses({
@@ -3328,6 +3977,12 @@ export async function createGatewayApp(overrides = {}) {
     const requestedViggleMode = String(body.mode || "").trim();
     const viggleEditing = entry.id === "video-h3-viggle-swap" && /^(edit|edit-singularity)$/i.test(requestedViggleMode);
     let videoMode = String(body.mode || "").trim();
+    if (hyperflow) {
+      if (!videoMode) videoMode = files.length || videoFiles.length || audioFiles.length ? "reference" : "text";
+      const frameMode = params.frameMode ?? (files.length >= 2 ? "both" : files[0]?.fieldname === "last_frame" ? "last" : "first");
+      validateHomeVideoMedia({ mode: videoMode, frameMode, imageCount: files.length, videoCount: videoFiles.length, audioCount: audioFiles.length });
+      if (videoMode === "frames") params.frameMode = frameMode;
+    }
     if (h3WorkflowId === "video-h3-t2v") videoMode = "text";
     else if (h3WorkflowId === "video-h3-frames") videoMode = "frames";
     else if (h3WorkflowId === "video-h3-fast") videoMode = videoMode === "text" ? "text" : "frames";
@@ -3467,7 +4122,7 @@ export async function createGatewayApp(overrides = {}) {
     let sourceVideoTruncated = false;
     let sourceFps = 0;
     let autoPins = null;
-    if (videoFiles.length && !easyMedia) {
+    if (videoFiles.length && !easyMedia && !lipSync) {
       // H3 统一按 24fps 出片：源视频用时长×24 换算帧数，30/60fps 素材不会算长。
       const sourceSeconds = Number(body.source_duration_seconds);
       const fromDuration = framesFromSeconds(sourceSeconds);
@@ -3590,7 +4245,7 @@ export async function createGatewayApp(overrides = {}) {
       }
       if (!probedFrames && fromDuration) logger.warn(`ffprobe 不可用，按上报时长 ${sourceSeconds}s 换算为 ${fromDuration} 帧`);
     }
-    const task = tasks.create({
+    const taskInput = {
       model: entry.name,
       request: {
         prompt: String(body.prompt || ""),
@@ -3608,8 +4263,11 @@ export async function createGatewayApp(overrides = {}) {
         segmented: context.viggleLong === true,
         segment_frames: context.viggleSegmentFrames || 0,
         ...(autoPins ? { meta: { mode: "viggle-one-shot", autoPins } } : {}),
+        ...(lipSyncRequest ? { params: lipSyncRequest.params, meta: { mode: "lip-sync", audioDuration: lipSyncRequest.audioDuration, effectiveDuration: lipSyncRequest.effectiveDuration, videoDuration: lipSyncRequest.videoDuration, fps: 24, warnings: lipSyncRequest.warnings } } : {}),
       },
-    });
+    };
+    const task = reserved ? Object.assign(reserved, taskInput) : tasks.create(taskInput);
+    if (reserved) await tasks.persistNow({ strict: true });
     tasks.enqueue(task, async (_task, progress, signal) => {
       // 长源视频走分段接力：每段单独 Remake，再用 RemakePrefix 串起来。
       const result = context.viggleLong
@@ -3670,12 +4328,44 @@ export async function createGatewayApp(overrides = {}) {
       };
     });
     logger.info(`video ${entry.name} queued ${task.id} ${req.id}`);
-    res.json({ id: task.id, object: "video", status: "queued", progress: 0, created_at: Math.floor(Date.now() / 1000) });
+    res.json({ id: task.id, object: "video", status: task.status, progress: task.progress, created_at: Math.floor(Date.now() / 1000), ...(lipSyncRequest ? { meta: task.request.meta, warnings: lipSyncRequest.warnings } : {}) });
+    } catch (error) {
+      if (reserved && reserved.status === "queued" && !reserved._run) {
+        reserved.status = "failed";
+        reserved.error = error.message;
+        reserved.completedAt = nowIso();
+        await tasks.persistNow();
+      }
+      throw error;
+    }
+  };
+  app.post("/v1/videos", creationVideoUpload.any(), submitVideoRequest);
+  const digitalHumanJobs = await createDigitalHumanJobs({
+    dataDir: config.dataDir, tasks, logger,
+    cancelVideo: (id) => tasks.cancel(id, comfy),
+    submitVideo: (segment, job, files, request) => submitVideoRequest({
+      ...request,
+      body: { task_id: segment.taskId, model: HOME_VIDEO_WORKFLOW, prompt: segment.prompt, seconds: String(segment.seconds), size: job.size, ratio: job.ratio, resolution_name: String(job.resolution), mode: "reference", generate_audio: "true", watermark: "false", params: JSON.stringify({ unet: "minimax_h3_ref2va_hyperflow_flash_int8_convrot.safetensors", loras: [], transition_step: 6 }) },
+      files: files.map((file) => ({ ...file, fieldname: file.fieldname === "image" ? "images" : "audio[]" })),
+    }, { status() { return this; }, json(value) { return value; } }),
   });
+  app.get("/api/digital-human/capabilities", (_req, res) => res.json({ backgroundBatch: 1 }));
+  app.post("/api/digital-human/jobs", creationVideoUpload.any(), async (req, res) => {
+    let input;
+    try { input = JSON.parse(req.body?.job || "null"); } catch { throw new HttpError("数字人批次 JSON 无效"); }
+    const job = await digitalHumanJobs.create(input, req.files || [], { id: req.id, headers: req.headers, protocol: req.protocol, get: req.get.bind(req) });
+    res.status(202).json(job);
+  });
+  app.get("/api/digital-human/jobs/:id", (req, res) => {
+    const job = digitalHumanJobs.get(req.params.id);
+    if (!job) throw new HttpError("数字人批次不存在；未自动重新提交", { status: 404 });
+    res.json(job);
+  });
+  app.post("/api/digital-human/jobs/:id/cancel", async (req, res) => res.json(await digitalHumanJobs.cancel(req.params.id)));
 
   app.get("/v1/videos/:id", (req, res) => {
     const task = tasks.get(req.params.id);
-    if (!task) throw new HttpError("视频任务不存在", { status: 404, code: "video_not_found" });
+    if (!task || task.object !== "video") throw new HttpError("视频任务不存在", { status: 404, code: "video_not_found" });
     const data = taskResponse(req, task);
     const preview = task.promptId ? previewHub.get(task.promptId) : null;
     const stepProgress = task.promptId ? previewHub.getProgress(task.promptId) : null;
@@ -3699,6 +4389,7 @@ export async function createGatewayApp(overrides = {}) {
       created_at: data.createdAt,
       completed_at: data.completedAt,
       model: data.model,
+      ...(data.model === LIP_SYNC_ID ? { meta: task.request?.meta, warnings: task.request?.meta?.warnings || [] } : {}),
     });
   });
 
@@ -3946,7 +4637,7 @@ export async function createGatewayApp(overrides = {}) {
 
   app.get("/v1/videos/:id/content", (req, res) => {
     const task = tasks.get(req.params.id);
-    if (!task) throw new HttpError("视频任务不存在", { status: 404, code: "video_not_found" });
+    if (!task || task.object !== "video") throw new HttpError("视频任务不存在", { status: 404, code: "video_not_found" });
     const file = tasks.contentPath(req.params.id);
     if (!file) throw new HttpError("视频文件还没有生成完成", { status: 409, code: "video_not_ready" });
     res.sendFile(path.basename(file), { root: path.dirname(file), dotfiles: "deny" });
@@ -3957,7 +4648,8 @@ export async function createGatewayApp(overrides = {}) {
   // 这里只按记录的 promptId 查 history、再从本地输出目录把它取回来。
   app.post("/v1/videos/:id/recover", async (req, res) => {
     const task = tasks.get(req.params.id);
-    if (!task) throw new HttpError("视频任务不存在", { status: 404, code: "video_not_found" });
+    if (!task || task.object !== "video") throw new HttpError("视频任务不存在", { status: 404, code: "video_not_found" });
+    if (task.artifactDeleted || outputRegistry.isDeleted(task.file) || outputRegistry.isPromptDeleted(task.promptId || task.partialOutput?.promptId)) throw new HttpError("该任务产物已确认删除，不允许恢复", { status: 409, code: "artifact_deleted" });
     if (task.status === "completed") {
       res.json({ ...taskResponse(req, task), recovered: false });
       return;
@@ -3990,6 +4682,7 @@ export async function createGatewayApp(overrides = {}) {
     if (!recovered) {
       throw new HttpError("在 ComfyUI 输出目录里没有找到这个任务的产物", { status: 404, code: "video_recover_file_missing" });
     }
+    await outputRegistry.registerComfy({ file: recovered.file, buffer: recovered.buffer, promptId, requestId: task.id });
     const saved = await tasks.saveOutput(task.id, recovered.buffer, extFromMime(recovered.mimeType, recovered.file.filename, "mp4"));
     task.status = "completed";
     task.progress = 1;
@@ -4007,7 +4700,7 @@ export async function createGatewayApp(overrides = {}) {
 
   app.post("/v1/videos/:id/cancel", async (req, res) => {
     const task = tasks.get(req.params.id);
-    if (!task) throw new HttpError("视频任务不存在", { status: 404, code: "video_not_found" });
+    if (!task || task.object !== "video") throw new HttpError("视频任务不存在", { status: 404, code: "video_not_found" });
     const result = await tasks.cancel(req.params.id, comfy);
     res.json({ ...result, url: result.url ? absoluteTaskUrl(config, req, result.url) : null });
   });
@@ -4092,6 +4785,14 @@ export async function createGatewayApp(overrides = {}) {
     res.json(taskResponse(req, task));
   });
 
+  app.post("/v1/tasks/:id/cancel", async (req, res) => {
+    const task = tasks.get(req.params.id);
+    if (!task) throw new HttpError("任务不存在", { status: 404, code: "task_not_found" });
+    await tasks.cancel(task.id, comfy);
+    await tasks.persistNow();
+    res.json(taskResponse(req, task));
+  });
+
   app.get("/files/:name", (req, res) => {
     const filename = String(req.params.name || "");
     if (!filename || filename.length > 240 || /[\u0000-\u001f\u007f<>:"/\\|?*]/.test(filename) || filename.startsWith(".") || /[. ]$/.test(filename)) throw new HttpError("文件名称无效", { status: 400, code: "invalid_filename" });
@@ -4105,6 +4806,19 @@ export async function createGatewayApp(overrides = {}) {
   });
 
   app.use((error, req, res, _next) => {
+    // JSON 解析器和第三方异常都可能回显请求正文，首页入口仅暴露受控错误。
+    if (/^\/api\/home\/agent\/?$/i.test(req.path) && !(error instanceof HomeAgentError)) {
+      error = new HomeAgentError(error?.type === "entity.too.large" ? "首页 Agent 请求体过大" : "首页 Agent 请求格式无效或处理失败", {
+        status: Number(error?.status) || 500,
+        code: error?.type === "entity.parse.failed" ? "invalid_json" : error?.type === "entity.too.large" ? "request_too_large" : "home_agent_failed",
+      });
+    }
+    if (/^\/api\/home\/agent\/?$/i.test(req.path) && /(?:^|,)\s*application\/x-ndjson\s*(?:;|,|$)/i.test(req.get("accept") || "")) {
+      if (res.destroyed || res.writableEnded) return;
+      if (!res.headersSent) res.status(error.status || 500).type("application/x-ndjson");
+      res.end(`${JSON.stringify({ type: "error", error: { message: error.message, code: error.code } })}\n`);
+      return;
+    }
     if (error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE") {
       const limitMb = Math.round(Number(config.maxUploadBytes || 0) / (1024 * 1024));
       error.message = `上传文件过大：单个文件上限 ${limitMb} MB。请压缩或剪短视频后重试（有需要可在 launcher/config.json 调整 maxUploadBytes）。`;
@@ -4127,12 +4841,12 @@ export async function createGatewayApp(overrides = {}) {
     );
   });
 
-  return { app, config, logger, registry, tasks, sessions, setup, comfy, skinUnlocks, abortActiveRequests, assistant };
+  return { app, config, logger, registry, tasks, sessions, setup, comfy, skinUnlocks, abortActiveRequests, assistant, dramaJobs, digitalHumanJobs };
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
-  const { app, config, logger, tasks, setup, comfy, abortActiveRequests, assistant } = await createGatewayApp();
+  const { app, config, logger, tasks, setup, comfy, abortActiveRequests, assistant, dramaJobs, digitalHumanJobs } = await createGatewayApp();
   let cleanupTimer = null;
   let stopping = false;
   const cleanup = () =>
@@ -4152,7 +4866,7 @@ if (isMain) {
     stopping = true;
     logger.info("shutting down");
     if (cleanupTimer) clearInterval(cleanupTimer);
-    await stopGateway({ tasks, comfy, setup, server, abortActiveRequests, assistant, logger });
+    await stopGateway({ tasks, comfy, setup, server, abortActiveRequests, assistant, logger, dramaJobs, digitalHumanJobs });
     process.exit(exitCode);
   };
   app.locals.requestShutdown = () => void shutdown();

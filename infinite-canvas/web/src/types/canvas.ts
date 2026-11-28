@@ -112,6 +112,8 @@ export type CanvasMossLayout = {
 };
 
 export type CanvasNodeMetadata = {
+    /** 只标记当前产物来源；上传替换时必须重置，不能仅凭模型配置判断。 */
+    assetOrigin?: "generated" | "input";
     content?: string;
     composerContent?: string;
     // Prompt before connected text expansion, used to replay a generation once.
@@ -119,6 +121,9 @@ export type CanvasNodeMetadata = {
     prompt?: string;
     status?: CanvasNodeStatus;
     errorDetails?: string;
+    /** 本地图片整批任务引用；提交前持久化，重入/刷新只查询原ID。 */
+    imageTasks?: Array<{ id: string; baseUrl: string; imageId: string; status?: string; phase?: "prepared" | "submitting" | "accepted" }>;
+    imageTaskOriginId?: string;
     fontSize?: number;
     generationMode?: CanvasGenerationMode;
     generationType?: CanvasImageGenerationType;
@@ -159,7 +164,10 @@ export type CanvasNodeMetadata = {
     captionPrompt?: string;
     captionError?: string;
     captionEngineUsed?: "qwen35" | "florence" | "cloud";
-    promptOptimizeStatus?: "running" | "done" | "error";
+    promptOptimizeStatus?: "queued" | "running" | "cancelling" | "cancelled" | "done" | "error";
+    promptOptimizeTaskId?: string;
+    promptOptimizeStartedAt?: number;
+    promptOptimizeTaskNotFound?: boolean;
     promptOptimizeKind?: "h3" | "image";
     promptOptimizePrompt?: string;
     promptOptimizeSource?: string;
@@ -256,6 +264,9 @@ export type CanvasNodeMetadata = {
     params?: Record<string, unknown>; // Per-node model params (e.g. LoRA stack).
     model3d?: { url: string; bytes?: number; filename?: string; mode?: "synthetic" | "real"; steps?: number; format?: "ply" | "glb" };
     model3dEngine?: "idol" | "moge";
+    /** 后台 3D 任务引用：刷新/切画布只续查，不重新提交采样。 */
+    model3dTaskId?: string;
+    model3dTaskNotFound?: boolean;
     stage3d?: {
         scene: { url: string; filename?: string; bytes?: number };
         character?: { url: string; filename?: string; bytes?: number };

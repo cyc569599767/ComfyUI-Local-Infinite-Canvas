@@ -5,7 +5,7 @@ import { Box, ChevronLeft, ChevronRight, Globe, Group, Maximize2, Mountain, User
 import { saveAs } from "file-saver";
 import { useTranslation } from "react-i18next";
 
-import { requestEdit, requestGeneration, requestImageAngle, requestImageFourView, requestImageQuestion, requestImageTo3D, requestSceneTo3D, requestUpscale } from "@/services/api/image";
+import { imageTaskBaseUrl, requestEdit, requestGeneration, requestImageAngle, requestImageFourView, requestImageQuestion, requestImageTo3D, requestSceneTo3D, requestUpscale } from "@/services/api/image";
 import { requestScene3DPanorama, type Scene3DOffset } from "@/services/api/scene3d-panorama";
 import { requestSwapChain } from "@/services/api/swap-chain-job";
 import { formatDetailMediaSize, resolveDetailMediaSize } from "@/lib/canvas/detail-media-size";
@@ -18,10 +18,11 @@ import { activePromptCloudApi, channelModelOf, defaultConfig, selectableModelsBy
 import { ensureImagePreview, imageToDataUrl, resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { resolveMediaUrl, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { nanoid } from "nanoid";
-import { dataUrlToFile, getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
+import { dataUrlToFile, readImageMeta } from "@/lib/image-utils";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
-import { useAssetStore, type Asset } from "@/stores/use-asset-store";
+import { flushAssetPersistence, useAssetStore, type Asset } from "@/stores/use-asset-store";
+import { canvasNodeAssets } from "@/lib/canvas/canvas-assets";
 import { baseVideoWorkflowId, videoWorkflowId } from "@/lib/canvas/video-model-mode";
 import { withSelfSourceVideo as mergeSelfSourceVideo } from "@/lib/canvas/self-source-video";
 import { automationImageSize, computeAutomationLayout } from "@/lib/automation/layout";
@@ -62,7 +63,6 @@ import { CanvasNode } from "@/components/canvas/canvas-node";
 import { CanvasNodePromptPanel, type CanvasNodeGenerationMode } from "@/components/canvas/canvas-node-prompt-panel";
 import { CanvasOnboarding } from "@/components/onboarding/canvas-onboarding";
 import { CanvasFreeCardPanel, freeCardInfoFromSummary } from "@/components/canvas/canvas-free-card-panel";
-import { CanvasToolbar } from "@/components/canvas/canvas-toolbar";
 import type { InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
 import { CanvasSidePanel } from "@/components/canvas/canvas-side-panel";
 import { CanvasSaveStyleModal, type StyleRecipeDraft } from "@/components/canvas/canvas-save-style-modal";
@@ -71,7 +71,13 @@ import { creationOutputName, creationDownloadName, safeCreationName } from "@/li
 import { useAgentStore } from "@/stores/use-agent-store";
 import { buildStyleRecipeConfig, resolveStyleRecipeModel, styleRecipeModelLabel } from "@/lib/canvas/style-recipe";
 import { normalizeStyleRecipeLoras, useStyleRecipeStore, type StyleRecipe } from "@/stores/use-style-recipe-store";
-import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { flushCanvasStore, useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { LOCAL_GATEWAY_BASE_URL } from "@/constant/app-mode";
+import { createModel3DTaskId, Model3DTaskError, waitForModel3DTask, type Model3DEngine, type Model3DTaskResult } from "@/services/api/model3d-task";
+import { ensureImageTaskSupport } from "@/services/api/image-task";
+import { hasCanvasImageTask } from "@/lib/canvas/image-tasks";
+import { useCanvasImageTasks } from "@/pages/canvas/hooks/use-image-tasks";
+import { usePromptOptimizeTask } from "@/pages/canvas/hooks/use-prompt-optimize-task";
 import { useAgentBridge } from "@/pages/canvas/hooks/use-agent-bridge";
 import { usePluginHost } from "@/pages/canvas/hooks/use-plugin-host";
 import { buildNodeMentionReferences, getGroupResourceNodes, isCanvasReferenceNode, resolveCanvasBaseImage, type CanvasBaseImage, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
@@ -87,7 +93,7 @@ import { fetchAvailableLoras } from "@/services/api/loras";
 import { applyNodeConfigPatch, audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, createCanvasNode, imageMetadata, removeBatchImage, videoMetadata } from "@/lib/canvas/canvas-node-factory";
 import { normalizeAudioModeValue } from "@/lib/audio-generation";
 import { recallNodeSettings } from "@/lib/canvas/node-settings-memory";
-import { MODEL3D_DEFAULT_SIZE, MODEL3D_NODE_TYPE, STAGE3D_DEFAULT_SIZE, STAGE3D_NODE_TYPE } from "@/lib/canvas/model3d";
+import { applyModel3DTaskResult, MODEL3D_DEFAULT_SIZE, MODEL3D_NODE_TYPE, STAGE3D_DEFAULT_SIZE, STAGE3D_NODE_TYPE } from "@/lib/canvas/model3d";
 import { applyGroupSelection, applyUngroupSelection, canGroupSelectedNodes, canUngroupSelectedNodes, collectGroupMemberNodes, findContainingGroupId, findGroupDropTarget, focusViewportForNode, getConnectionTargetAnchor, getGroupWrapRect, normalizeConnection, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
 import { rememberLastCanvas } from "@/lib/canvas/last-canvas";
 import { planWorkflowAppLayout, type WorkflowApp } from "@/lib/canvas/workflow-apps";
@@ -101,6 +107,7 @@ import {
     getGenerationCount,
     getInputSummary,
     hasResumableVideoTask,
+    hasResumableModel3DTask,
     hydrateAssistantImages,
     hydrateCanvasImages,
     imageExtension,
@@ -214,7 +221,7 @@ function applyGeneratedVideo(item: CanvasNodeData, video: UploadedFile, extra: C
         width: videoSize.width,
         height: videoSize.height,
         position: { x: item.position.x + item.width / 2 - videoSize.width / 2, y: item.position.y + item.height / 2 - videoSize.height / 2 },
-        metadata: { ...item.metadata, ...videoMetadata(video), ...extra },
+        metadata: { ...item.metadata, ...videoMetadata(video), ...extra, assetOrigin: "generated" },
     };
 }
 
@@ -340,9 +347,6 @@ function InfiniteCanvasPage() {
         assetInsertMountedRef.current = true;
         return () => { assetInsertMountedRef.current = false; };
     }, []);
-    const localAgentConnected = useAgentStore((state) => state.connected);
-    const localAgentActivity = useAgentStore((state) => state.activity);
-    const localAgentEnabled = useAgentStore((state) => state.enabled);
     const agentPanelOpen = useAgentStore((state) => state.panelOpen);
     const toggleAgentPanel = useAgentStore((state) => state.togglePanel);
     const containerRef = useRef<HTMLDivElement>(null);
@@ -378,7 +382,7 @@ function InfiniteCanvasPage() {
     const effectiveConfig = useEffectiveConfig();
     const isAiConfigReady = useConfigStore((state) => state.isAiConfigReady);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
-    const addAsset = useAssetStore((state) => state.addAsset);
+    const saveCanvasAssets = useAssetStore((state) => state.saveCanvasAssets);
     const cleanupAssetImages = useAssetStore((state) => state.cleanupImages);
     const hydrated = useCanvasStore((state) => state.hydrated);
     const createProject = useCanvasStore((state) => state.createProject);
@@ -574,6 +578,7 @@ function InfiniteCanvasPage() {
     const generationStepTimersRef = useRef(new Map<string, number>());
     const generationStepTracksRef = useRef(new Map<string, Map<string, { step: number; total: number }>>());
     const videoPollIdsRef = useRef(new Set<string>());
+    const { startPromptOptimization, stopPromptOptimization } = usePromptOptimizeTask({ projectId, projectLoaded, nodesRef, setNodes });
 
     const createHistoryEntry = useCallback(
         (): CanvasHistoryEntry => ({
@@ -593,6 +598,9 @@ function InfiniteCanvasPage() {
         },
         [cleanupAssetImages],
     );
+
+    const imageTaskError = useCallback((detail: string) => { message.error(detail); }, [message]);
+    const imageTasks = useCanvasImageTasks({ projectId, nodesRef, connectionsRef, setNodes, onError: imageTaskError });
 
     const refreshGenerationTimer = useCallback(() => {
         const starts = [...generationStartedAtRef.current.values()];
@@ -806,7 +814,90 @@ function InfiniteCanvasPage() {
         [effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, refreshGenerationTimer, startGenerationRequest, t, updateVideoPreview, updateVideoSteps],
     );
 
+    const model3DRequestsRef = useRef(new Map<string, AbortController>());
+    const runModel3DTask = useCallback(
+        async (targetId: string, engine: Model3DEngine, sourceNode?: CanvasNodeData, resumeTaskId?: string, resubmit = false) => {
+            if (model3DRequestsRef.current.has(targetId)) return;
+            const epoch = projectEpochRef.current;
+            const controller = startGenerationRequest(targetId, sourceNode?.id || targetId, targetId);
+            model3DRequestsRef.current.set(targetId, controller);
+            const isCurrent = () => epoch === projectEpochRef.current && !controller.signal.aborted;
+            const taskId = resumeTaskId || createModel3DTaskId();
+            const patch = (metadata: Partial<CanvasNodeData["metadata"]>) => {
+                if (!isCurrent()) return;
+                const next = nodesRef.current.map((node) => node.id === targetId ? { ...node, metadata: { ...node.metadata, ...metadata } } : node);
+                nodesRef.current = next;
+                setNodes(next);
+                updateProject(projectId, { nodes: next, connections: connectionsRef.current });
+            };
+            setRunningNodeId(targetId);
+            try {
+                let result: Model3DTaskResult;
+                if (resumeTaskId && !resubmit) {
+                    patch({ status: NODE_STATUS_LOADING, errorDetails: undefined });
+                    result = await waitForModel3DTask({ baseUrl: LOCAL_GATEWAY_BASE_URL, apiKey: "local" }, { id: taskId, engine }, { signal: controller.signal });
+                } else {
+                    if (!sourceNode?.metadata?.content) throw new Error("3D 生成缺少输入图片");
+                    const dataUrl = await imageToDataUrl({ url: sourceNode.metadata.content, storageKey: sourceNode.metadata.storageKey });
+                    const file = dataUrlToFile({ id: sourceNode.id, name: `${sourceNode.title || sourceNode.id}.png`, type: sourceNode.metadata.mimeType || "image/png", dataUrl });
+                    if (!isCurrent()) return;
+                    const options = {
+                        signal: controller.signal,
+                        onTaskCreated: async () => {
+                            patch({ model3dTaskId: taskId, model3dTaskNotFound: undefined, model3dEngine: engine, status: NODE_STATUS_LOADING, errorDetails: undefined, generationStartedAt: generationStartedAtRef.current.get(targetId) || Date.now() });
+                            await flushCanvasStore();
+                        },
+                    };
+                    if (engine === "idol") {
+                        const mode = sourceNode.metadata.generationType || sourceNode.metadata.model || sourceNode.metadata.freeWorkflowId ? "synthetic" : "real";
+                        result = { ...await requestImageTo3D(effectiveConfig, file, { mode, steps: 50, taskId }, options), taskId, engine };
+                    } else {
+                        result = { ...await requestSceneTo3D(effectiveConfig, file, { resolution: 6, decimation: 2, taskId }, options), taskId, engine };
+                    }
+                }
+                if (!isCurrent()) return;
+                // 预览失败不应把已经完成的模型判为失败；模型地址才是主产物。
+                const preview = result.previewUrl ? await uploadImage(result.previewUrl, { signal: controller.signal }).catch(() => null) : null;
+                if (!isCurrent()) return;
+                const node = nodesRef.current.find((item) => item.id === targetId);
+                if (!node) return;
+                patch({ ...applyModel3DTaskResult(node, result).metadata, ...(preview ? imageMetadata(preview) : {}) });
+                await flushCanvasStore();
+            } catch (error) {
+                if (!isCurrent() || isGenerationCanceled(error)) return;
+                const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
+                // 查询断网仍保留 ID，重试按钮只续查；只有确定终态才允许重新生成。
+                patch({ status: NODE_STATUS_ERROR, errorDetails, model3dTaskNotFound: error instanceof Model3DTaskError && error.notFound, ...(error instanceof Model3DTaskError && error.terminal ? { model3dTaskId: undefined } : {}) });
+                await flushCanvasStore();
+                message.error(errorDetails);
+            } finally {
+                if (model3DRequestsRef.current.get(targetId) === controller) model3DRequestsRef.current.delete(targetId);
+                if (epoch === projectEpochRef.current && !controller.signal.aborted) {
+                    finishGenerationRequest(targetId, controller);
+                    setRunningNodeId((current) => current === targetId ? null : current);
+                }
+            }
+        },
+        [effectiveConfig, finishGenerationRequest, message, projectId, startGenerationRequest, t, updateProject],
+    );
+
+    useEffect(() => () => {
+        // 切画布/卸载只断开轮询，不能把页面离开当成用户点了「停止」。
+        for (const [id, controller] of model3DRequestsRef.current) {
+            controller.abort("page-unload");
+            unbindStepProgress(controller.signal);
+            generationRequestsRef.current.delete(id);
+            generationStartedAtRef.current.delete(id);
+        }
+        model3DRequestsRef.current.clear();
+    }, [projectId]);
+
     const stopGenerationByRunningId = useCallback((runningId: string) => {
+        const imageNodes = nodesRef.current.filter(n => hasCanvasImageTask(n) && (n.id === runningId || n.metadata?.imageTaskOriginId === runningId));
+        if (imageNodes.length) {
+            for (const node of imageNodes) void imageTasks.cancel(node.id);
+            return;
+        }
         const affectedNodeIds = new Set<string>();
         const finishedDurations = new Map<string, number>();
         const stoppedAt = Date.now();
@@ -850,6 +941,7 @@ function InfiniteCanvasPage() {
                     metadata: {
                         ...node.metadata,
                         status: NODE_STATUS_IDLE,
+                        model3dTaskId: undefined,
                         errorDetails: undefined,
                         stepProgress: undefined,
                         images: node.metadata.images?.map((image) => (image.status === NODE_STATUS_LOADING ? { ...image, status: NODE_STATUS_ERROR, errorDetails: t("common.requestCanceled") } : image)),
@@ -859,7 +951,7 @@ function InfiniteCanvasPage() {
                 };
             }),
         );
-    }, [refreshGenerationTimer, t]);
+    }, [imageTasks, refreshGenerationTimer, t]);
 
     const confirmStopGeneration = useCallback(
         (nodeId: string) => {
@@ -896,6 +988,8 @@ function InfiniteCanvasPage() {
                 if (!isCurrent()) return;
                 const restoredSessions = await hydrateAssistantImages(project.chatSessions || []);
                 if (!isCurrent()) return;
+                nodesRef.current = restoredNodes;
+                connectionsRef.current = project.connections;
                 setNodes(restoredNodes);
                 setConnections(project.connections);
                 setChatSessions(restoredSessions);
@@ -932,7 +1026,7 @@ function InfiniteCanvasPage() {
 
     useEffect(() => {
         if (!projectLoaded) return;
-        const resumable = nodes.filter(hasResumableVideoTask);
+        const resumable = nodes.filter((node) => hasCanvasImageTask(node) || hasResumableVideoTask(node) || hasResumableModel3DTask(node));
         const resumableIds = new Set(resumable.map((node) => node.id));
         let seeded = false;
         for (const node of resumable) {
@@ -946,10 +1040,26 @@ function InfiniteCanvasPage() {
         if (nodes.some((node) => !resumableIds.has(node.id) && node.metadata?.generationStartedAt !== undefined)) {
             setNodes((prev) => prev.map((node) => (!resumableIds.has(node.id) && node.metadata?.generationStartedAt !== undefined ? { ...node, metadata: { ...node.metadata, generationStartedAt: undefined } } : node)));
         }
-        resumable.forEach((node) => void pollVideoNodeTask(node, true));
+        resumable.forEach((node) => {
+            if (hasCanvasImageTask(node)) void imageTasks.resume(node);
+            else if (hasResumableModel3DTask(node)) void runModel3DTask(node.id, node.metadata?.model3dEngine === "moge" ? "moge" : "idol", undefined, node.metadata?.model3dTaskId);
+            else void pollVideoNodeTask(node, true);
+        });
         // Resume once after the current canvas is restored, not on later config identity changes.
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [projectLoaded]);
+
+    useEffect(() => {
+        let changed = false;
+        for (const [nodeId] of generationStartedAtRef.current) {
+            const node = nodes.find(n => n.id === nodeId);
+            if (node?.metadata?.imageTaskOriginId && !hasCanvasImageTask(node)) {
+                generationStartedAtRef.current.delete(nodeId);
+                changed = true;
+            }
+        }
+        if (changed) refreshGenerationTimer();
+    }, [nodes, refreshGenerationTimer]);
 
     useEffect(() => {
         if (!projectLoaded || searchParams.get("guide") !== "1") return;
@@ -1384,7 +1494,7 @@ function InfiniteCanvasPage() {
         selectedNodeIdsRef,
         viewportRef,
         generateNodeRef,
-        isGenerationActive: (nodeId) => generationRequestsRef.current.has(nodeId),
+        isGenerationActive: (nodeId) => generationRequestsRef.current.has(nodeId) || imageTasks.isActive(nodeId),
         setNodes,
         setConnections,
         setSelectedNodeIds,
@@ -2077,7 +2187,7 @@ function InfiniteCanvasPage() {
             position: { x: position.x - size.width / 2, y: position.y - size.height / 2 },
             width: size.width,
             height: size.height,
-            metadata: imageMetadata(image),
+            metadata: { ...imageMetadata(image), assetOrigin: "input" },
         };
 
         setNodes((prev) => [...prev, newNode]);
@@ -2099,7 +2209,7 @@ function InfiniteCanvasPage() {
                 position: { x: position.x - size.width / 2, y: position.y - size.height / 2 },
                 width: size.width,
                 height: size.height,
-                metadata: videoMetadata(video),
+                metadata: { ...videoMetadata(video), assetOrigin: "input" },
             },
         ]);
         setSelectedNodeIds(new Set([id]));
@@ -2120,7 +2230,7 @@ function InfiniteCanvasPage() {
                 position: { x: position.x - spec.width / 2, y: position.y - spec.height / 2 },
                 width: spec.width,
                 height: spec.height,
-                metadata: audioMetadata(audio),
+                metadata: { ...audioMetadata(audio), assetOrigin: "input" },
             },
         ]);
         setSelectedNodeIds(new Set([id]));
@@ -2133,7 +2243,7 @@ function InfiniteCanvasPage() {
             if (!trimmed) return false;
 
             const node = {
-                ...createCanvasNode(CanvasNodeType.Text, getCanvasCenter(), { content: trimmed, status: NODE_STATUS_SUCCESS }),
+                ...createCanvasNode(CanvasNodeType.Text, getCanvasCenter(), { assetOrigin: "input", content: trimmed, status: NODE_STATUS_SUCCESS }),
                 title: trimmed.slice(0, 32) || t("canvas.projectPage.clipboardText"),
             };
 
@@ -2304,7 +2414,7 @@ function InfiniteCanvasPage() {
         setNodes((prev) =>
             prev.map((node) =>
                 node.id === nodeId
-                    ? { ...node, metadata: { ...node.metadata, content, texts: node.metadata?.texts?.map((text) => (text.id === node.metadata?.primaryTextId ? { ...text, content } : text)) } }
+                    ? { ...node, metadata: { ...node.metadata, assetOrigin: "input", content, texts: node.metadata?.texts?.map((text) => (text.id === node.metadata?.primaryTextId ? { ...text, content } : text)) } }
                     : node,
             ),
         );
@@ -2367,6 +2477,7 @@ function InfiniteCanvasPage() {
             position: { x: node.position.x + node.width * 2 + 96, y: node.position.y + node.height / 2 - size.height / 2 },
             ...size,
             metadata: {
+                assetOrigin: node.metadata?.assetOrigin,
                 content: image.content,
                 storageKey: image.storageKey,
                 naturalWidth: image.naturalWidth,
@@ -2493,7 +2604,7 @@ function InfiniteCanvasPage() {
                     title: t(`canvas.videoFrames.${position}Title`, { name: node.title || t("assets.kinds.video") }),
                     position: { x, y },
                     ...size,
-                    metadata: imageMetadata(image),
+                    metadata: { ...imageMetadata(image), assetOrigin: "generated", references: [node.metadata.storageKey || node.metadata.content] },
                 };
                 setNodes((prev) => [...prev, child]);
                 setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: node.id, toNodeId: id }]);
@@ -2510,65 +2621,18 @@ function InfiniteCanvasPage() {
 
     const saveNodeAsset = useCallback(
         async (node: CanvasNodeData) => {
-            if (node.type === CanvasNodeType.Text) {
-                const content = node.metadata?.content?.trim();
-                if (!content) return message.error(t("canvas.projectPage.noTextToSave"));
-                addAsset({ kind: "text", title: creationOutputName(node, nodesRef.current) || node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasText"), coverUrl: "", tags: [], source: "Canvas", data: { content }, metadata: { source: "canvas", nodeId: node.id } });
-                message.success(t("common.addedToAssets"));
-                return;
+            const project = useCanvasStore.getState().openProject(projectId);
+            if (!project) return;
+            const inputs = canvasNodeAssets(project, node, { manual: true, title: creationOutputName(node, nodesRef.current) });
+            if (!inputs.length) {
+                const key = node.type === CanvasNodeType.Text ? "noTextToSave" : node.type === CanvasNodeType.Video ? "noVideoToSave" : isAudioNodeType(node.type) ? "noAudioToSave" : "noImageToSave";
+                return message.error(t(`canvas.projectPage.${key}`));
             }
-            if (node.type === CanvasNodeType.Video) {
-                if (!node.metadata?.content) return message.error(t("canvas.projectPage.noVideoToSave"));
-                addAsset({
-                    kind: "video",
-                    title: creationOutputName(node, nodesRef.current) || node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasVideo"),
-                    coverUrl: "",
-                    tags: [],
-                    source: "Canvas",
-                    data: { url: node.metadata.content, storageKey: node.metadata.storageKey, width: node.width, height: node.height, bytes: node.metadata.bytes || 0, mimeType: node.metadata.mimeType || "video/mp4" },
-                    metadata: { source: "canvas", nodeId: node.id, prompt: node.metadata?.prompt, creationOutput: node.metadata?.creationOutput },
-                });
-                message.success(t("common.addedToAssets"));
-                return;
-            }
-            if (isAudioNodeType(node.type)) {
-                if (!node.metadata?.content) return message.error(t("canvas.projectPage.noAudioToSave"));
-                addAsset({
-                    kind: "audio",
-                    title: creationOutputName(node, nodesRef.current) || node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasAudio"),
-                    coverUrl: "",
-                    tags: [],
-                    source: "Canvas",
-                    data: { url: node.metadata.content, storageKey: node.metadata.storageKey, bytes: node.metadata.bytes || 0, mimeType: node.metadata.mimeType || "audio/mpeg", durationMs: node.metadata.durationMs },
-                    metadata: { source: "canvas", nodeId: node.id, prompt: node.metadata?.prompt, creationOutput: node.metadata?.creationOutput },
-                });
-                message.success(t("common.addedToAssets"));
-                return;
-            }
-            const primaryImage = node.metadata?.images?.find((image) => image.id === node.metadata?.primaryImageId) || node.metadata?.images?.[0];
-            const imageContent = primaryImage?.content || node.metadata?.content || "";
-            const imageStorageKey = primaryImage?.storageKey || node.metadata?.storageKey;
-            if (!imageContent) return message.error(t("canvas.projectPage.noImageToSave"));
-            const dataUrl = imageStorageKey ? "" : imageContent;
-            addAsset({
-                kind: "image",
-                title: creationOutputName(node, nodesRef.current) || node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasImage"),
-                coverUrl: imageContent,
-                tags: [],
-                source: "Canvas",
-                data: {
-                    dataUrl,
-                    storageKey: imageStorageKey,
-                    width: primaryImage?.naturalWidth || node.metadata?.naturalWidth || node.width,
-                    height: primaryImage?.naturalHeight || node.metadata?.naturalHeight || node.height,
-                    bytes: primaryImage?.bytes || node.metadata?.bytes || getDataUrlByteSize(dataUrl),
-                    mimeType: primaryImage?.mimeType || node.metadata?.mimeType || "image/png",
-                },
-                metadata: { source: "canvas", nodeId: node.id, prompt: node.metadata?.prompt, creationOutput: node.metadata?.creationOutput },
-            });
+            saveCanvasAssets(inputs);
+            await flushAssetPersistence();
             message.success(t("common.addedToAssets"));
         },
-        [addAsset, message, t],
+        [projectId, saveCanvasAssets, message, t],
     );
 
     const stageNodeStyle = useCallback(
@@ -2580,24 +2644,11 @@ function InfiniteCanvasPage() {
                 message.error(t("canvas.projectPage.noImageToSave"));
                 return;
             }
-            const imageStorageKey = primaryImage?.storageKey || node.metadata?.storageKey;
-            const dataUrl = imageStorageKey ? "" : imageContent;
-            const thumbAssetId = addAsset({
-                kind: "image",
-                title: creationOutputName(node, nodesRef.current) || node.metadata?.prompt?.slice(0, 24) || t("canvas.projectPage.canvasImage"),
-                coverUrl: imageContent,
-                tags: [],
-                source: "Canvas",
-                data: {
-                    dataUrl,
-                    storageKey: imageStorageKey,
-                    width: primaryImage?.naturalWidth || node.metadata?.naturalWidth || node.width,
-                    height: primaryImage?.naturalHeight || node.metadata?.naturalHeight || node.height,
-                    bytes: primaryImage?.bytes || node.metadata?.bytes || getDataUrlByteSize(dataUrl),
-                    mimeType: primaryImage?.mimeType || node.metadata?.mimeType || "image/png",
-                },
-                metadata: { source: "canvas", nodeId: node.id, prompt: node.metadata?.prompt, creationOutput: node.metadata?.creationOutput },
-            });
+            const project = useCanvasStore.getState().openProject(projectId);
+            if (!project) return;
+            const [thumbAssetId] = saveCanvasAssets(canvasNodeAssets(project, node, { manual: true, title: creationOutputName(node, nodesRef.current) }));
+            if (!thumbAssetId) return;
+            await flushAssetPersistence();
             const prompt = node.metadata?.prompt?.trim() || "";
             const context = buildNodeGenerationContext(node.id, nodesRef.current, connectionsRef.current, prompt);
             const params = (node.metadata?.params || {}) as Record<string, unknown>;
@@ -2610,7 +2661,7 @@ function InfiniteCanvasPage() {
                 defaultName: t("canvas.styleRecipes.defaultName"),
             });
         },
-        [addAsset, effectiveConfig, message, t],
+        [projectId, saveCanvasAssets, effectiveConfig, message, t],
     );
 
     const createStyleRecipeCard = useCallback(
@@ -2735,6 +2786,8 @@ function InfiniteCanvasPage() {
             height: width * (image.height / image.width),
             metadata: {
                 ...imageMetadata(image),
+                assetOrigin: "generated",
+                references: [node.metadata.storageKey || node.metadata.content],
                 prompt: node.metadata?.prompt,
             },
         };
@@ -2768,6 +2821,8 @@ function InfiniteCanvasPage() {
                         height: cellHeight,
                         metadata: {
                             ...imageMetadata(image),
+                            assetOrigin: "generated",
+                            references: [node.metadata!.storageKey || node.metadata!.content!],
                             prompt: node.metadata?.prompt,
                         },
                     } satisfies CanvasNodeData;
@@ -2818,7 +2873,7 @@ function InfiniteCanvasPage() {
                     position: { x: node.position.x, y: node.position.y + node.height + 96 },
                     width: node.width,
                     height: node.height,
-                    metadata: imageMetadata(maskImage),
+                    metadata: { ...imageMetadata(maskImage), assetOrigin: "input" },
                 },
                 {
                     id: childId,
@@ -2845,7 +2900,7 @@ function InfiniteCanvasPage() {
                 const image = await requestEdit(generationConfig, prompt, references, { signal: controller.signal }).then((items) => items[0]);
                 const uploaded = await uploadImage(image.dataUrl, { signal: controller.signal });
                 const size = fitNodeSize(uploaded.width, uploaded.height, node.width, node.height);
-                setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt, ...generationMetadata } } : item)));
+                setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", prompt, ...generationMetadata } } : item)));
             } catch (error) {
                 if (isGenerationCanceled(error)) return;
                 const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.maskFailed");
@@ -2899,7 +2954,7 @@ function InfiniteCanvasPage() {
                 const image = await requestEdit(generationConfig, payload.prompt, references, { signal: controller.signal }).then((items) => items[0]);
                 const uploaded = await uploadImage(image.dataUrl, { signal: controller.signal });
                 const size = fitNodeSize(uploaded.width, uploaded.height, node.width, node.height);
-                setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt: payload.prompt, ...generationMetadata } } : item)));
+                setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", prompt: payload.prompt, ...generationMetadata } } : item)));
             } catch (error) {
                 if (isGenerationCanceled(error)) return;
                 const errorDetails = error instanceof Error ? error.message : "扩图失败";
@@ -2952,7 +3007,7 @@ function InfiniteCanvasPage() {
                 if (!image) throw new Error("MOSS 布局生成没有返回图片");
                 const uploaded = await uploadImage(image.dataUrl, { signal: controller.signal });
                 const size = fitNodeSize(uploaded.width, uploaded.height, node.width, node.height);
-                setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt: payload.summary, layout: payload, ...generationMetadata } } : item)));
+                setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", prompt: payload.summary, layout: payload, ...generationMetadata } } : item)));
             } catch (error) {
                 if (isGenerationCanceled(error)) return;
                 const errorDetails = error instanceof Error ? error.message : "MOSS 布局生成失败";
@@ -2982,7 +3037,7 @@ function InfiniteCanvasPage() {
                 position: { x: node.position.x + node.width + 96, y: node.position.y },
                 width: imageConfig.width,
                 height: imageConfig.height,
-                metadata: { prompt: node.metadata?.prompt, status: NODE_STATUS_LOADING },
+                metadata: { assetOrigin: "generated", prompt: node.metadata?.prompt, status: NODE_STATUS_LOADING, freeWorkflowId: params.workflowId, params: params.params, references: [node.metadata!.storageKey || node.metadata!.content!] },
             },
         ]);
         setConnections((prev) => [...prev, { id: nanoid(), fromNodeId: node.id, toNodeId: childId }]);
@@ -3006,7 +3061,7 @@ function InfiniteCanvasPage() {
             setNodes((prev) =>
                 prev.map((item) =>
                     item.id === childId
-                        ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), status: NODE_STATUS_SUCCESS } }
+                        ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", status: NODE_STATUS_SUCCESS } }
                         : item,
                 ),
             );
@@ -3354,7 +3409,7 @@ function InfiniteCanvasPage() {
                 const image = await requestImageAngle(generationConfig, prompt, params, [sourceReference], { signal: controller.signal }).then((items) => items[0]);
                 const uploaded = await uploadImage(image.dataUrl, { signal: controller.signal });
                 const size = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
-                setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt, ...generationMetadata } } : item)));
+                setNodes((prev) => prev.map((item) => (item.id === childId ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", prompt, ...generationMetadata } } : item)));
             } catch (error) {
                 if (isGenerationCanceled(error)) return;
                 const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
@@ -3407,7 +3462,7 @@ function InfiniteCanvasPage() {
                 setNodes((prev) =>
                     prev.map((item) =>
                         item.id === childId
-                            ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), prompt: FOUR_VIEW_PROMPT, status: NODE_STATUS_SUCCESS, ...generationMetadata } }
+                            ? { ...item, width: size.width, height: size.height, metadata: { ...item.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", prompt: FOUR_VIEW_PROMPT, status: NODE_STATUS_SUCCESS, ...generationMetadata } }
                             : item,
                     ),
                 );
@@ -3425,58 +3480,8 @@ function InfiniteCanvasPage() {
     );
 
     const runImageTo3D = useCallback(
-        async (targetId: string, sourceNode: CanvasNodeData) => {
-            if (!sourceNode.metadata?.content) return;
-            const mode = sourceNode.metadata?.generationType || sourceNode.metadata?.model || sourceNode.metadata?.freeWorkflowId ? "synthetic" : "real";
-            setRunningNodeId(targetId);
-            setNodes((prev) => prev.map((item) => (item.id === targetId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined } } : item)));
-            const controller = startGenerationRequest(targetId, sourceNode.id, targetId);
-            try {
-                const dataUrl = await imageToDataUrl({ url: sourceNode.metadata.content, storageKey: sourceNode.metadata.storageKey });
-                const file = dataUrlToFile({
-                    id: sourceNode.id,
-                    name: `${sourceNode.title || sourceNode.id}.png`,
-                    type: sourceNode.metadata.mimeType || "image/png",
-                    dataUrl,
-                });
-                if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
-                const result = await requestImageTo3D(effectiveConfig, file, { mode, steps: 50 }, { signal: controller.signal });
-                if (controller.signal.aborted) return;
-                const preview = result.previewUrl ? await uploadImage(result.previewUrl, { signal: controller.signal }) : null;
-                setNodes((prev) =>
-                    prev.map((item) =>
-                        item.id === targetId
-                            ? {
-                                  ...item,
-                                  metadata: {
-                                      ...item.metadata,
-                                      ...(preview
-                                          ? { content: preview.url, storageKey: preview.storageKey, mimeType: preview.mimeType, bytes: preview.bytes, naturalWidth: preview.width, naturalHeight: preview.height }
-                                          : {}),
-                                      status: NODE_STATUS_SUCCESS,
-                                      errorDetails: undefined,
-                                      model3d: { url: result.modelUrl, bytes: result.modelBytes, filename: result.fileName, mode: result.mode, steps: 50, format: "ply" },
-                                      model3dEngine: "idol",
-                                      seed: result.seed != null ? String(result.seed) : undefined,
-                                  },
-                              }
-                            : item,
-                    ),
-                );
-            } catch (error) {
-                if (isGenerationCanceled(error)) {
-                    setNodes((prev) => prev.map((item) => (item.id === targetId ? { ...item, metadata: { ...item.metadata, status: item.metadata?.model3d ? NODE_STATUS_SUCCESS : NODE_STATUS_IDLE } } : item)));
-                    return;
-                }
-                const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
-                message.error(errorDetails);
-                setNodes((prev) => prev.map((item) => (item.id === targetId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails } } : item)));
-            } finally {
-                finishGenerationRequest(targetId, controller);
-                setRunningNodeId((current) => (current === targetId ? null : current));
-            }
-        },
-        [effectiveConfig, finishGenerationRequest, message, startGenerationRequest, t],
+        (targetId: string, sourceNode: CanvasNodeData) => runModel3DTask(targetId, "idol", sourceNode),
+        [runModel3DTask],
     );
 
     const to3DImageNode = useCallback(
@@ -3507,56 +3512,8 @@ function InfiniteCanvasPage() {
     );
 
     const runSceneTo3D = useCallback(
-        async (targetId: string, sourceNode: CanvasNodeData) => {
-            if (!sourceNode.metadata?.content) return;
-            setRunningNodeId(targetId);
-            setNodes((prev) => prev.map((item) => (item.id === targetId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_LOADING, errorDetails: undefined } } : item)));
-            const controller = startGenerationRequest(targetId, sourceNode.id, targetId);
-            try {
-                const dataUrl = await imageToDataUrl({ url: sourceNode.metadata.content, storageKey: sourceNode.metadata.storageKey });
-                const file = dataUrlToFile({
-                    id: sourceNode.id,
-                    name: `${sourceNode.title || sourceNode.id}.png`,
-                    type: sourceNode.metadata.mimeType || "image/png",
-                    dataUrl,
-                });
-                if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
-                const result = await requestSceneTo3D(effectiveConfig, file, { resolution: 6, decimation: 2 }, { signal: controller.signal });
-                if (controller.signal.aborted) return;
-                const preview = result.previewUrl ? await uploadImage(result.previewUrl, { signal: controller.signal }) : null;
-                setNodes((prev) =>
-                    prev.map((item) =>
-                        item.id === targetId
-                            ? {
-                                  ...item,
-                                  metadata: {
-                                      ...item.metadata,
-                                      ...(preview
-                                          ? { content: preview.url, storageKey: preview.storageKey, mimeType: preview.mimeType, bytes: preview.bytes, naturalWidth: preview.width, naturalHeight: preview.height }
-                                          : {}),
-                                      status: NODE_STATUS_SUCCESS,
-                                      errorDetails: undefined,
-                                      model3d: { url: result.modelUrl, bytes: result.modelBytes, filename: result.fileName, format: "glb", steps: result.resolution },
-                                      model3dEngine: "moge",
-                                  },
-                              }
-                            : item,
-                    ),
-                );
-            } catch (error) {
-                if (isGenerationCanceled(error)) {
-                    setNodes((prev) => prev.map((item) => (item.id === targetId ? { ...item, metadata: { ...item.metadata, status: item.metadata?.model3d ? NODE_STATUS_SUCCESS : NODE_STATUS_IDLE } } : item)));
-                    return;
-                }
-                const errorDetails = error instanceof Error ? error.message : t("canvas.projectPage.generationFailed");
-                message.error(errorDetails);
-                setNodes((prev) => prev.map((item) => (item.id === targetId ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_ERROR, errorDetails } } : item)));
-            } finally {
-                finishGenerationRequest(targetId, controller);
-                setRunningNodeId((current) => (current === targetId ? null : current));
-            }
-        },
-        [effectiveConfig, finishGenerationRequest, message, startGenerationRequest, t],
+        (targetId: string, sourceNode: CanvasNodeData) => runModel3DTask(targetId, "moge", sourceNode),
+        [runModel3DTask],
     );
 
     const sceneTo3DImageNode = useCallback(
@@ -3647,6 +3604,7 @@ function InfiniteCanvasPage() {
                                       status: NODE_STATUS_SUCCESS,
                                       errorDetails: undefined,
                                       stepProgress: undefined,
+                                      assetOrigin: "generated",
                                       panoramaSource: { nodeId: sourceNode.id, prompt: options.prompt || "", offset: options.offset },
                                   },
                               }
@@ -3742,7 +3700,8 @@ function InfiniteCanvasPage() {
                                   ...item,
                                   metadata: {
                                       ...item.metadata,
-                                      ...(video ? { content: video.url, storageKey: video.storageKey, mimeType: video.mimeType, bytes: video.bytes, naturalWidth: video.width, naturalHeight: video.height } : {}),
+                                      ...(video ? { ...videoMetadata(video) } : { content: result.videoUrl, mimeType: "video/mp4" }),
+                                      assetOrigin: "generated",
                                       status: NODE_STATUS_SUCCESS,
                                       errorDetails: undefined,
                                       stepProgress: undefined,
@@ -3844,7 +3803,7 @@ function InfiniteCanvasPage() {
                     position: { x: resultX + resultWidth + 80, y: sourceNode.position.y + index * (size.height + 24) },
                     width: size.width,
                     height: size.height,
-                    metadata: imageMetadata(image),
+                    metadata: { ...imageMetadata(image), assetOrigin: "input" },
                 });
                 addedConnections.push({ id: nanoid(), fromNodeId: refId, toNodeId: resultId });
             });
@@ -3917,7 +3876,7 @@ function InfiniteCanvasPage() {
                                       position: { x: node.position.x + node.width / 2 - spec.width / 2, y: node.position.y + node.height / 2 - spec.height / 2 },
                                       width: spec.width,
                                       height: spec.height,
-                                      metadata: { ...node.metadata, ...audioMetadata(audio), errorDetails: undefined },
+                                      metadata: { ...node.metadata, ...audioMetadata(audio), assetOrigin: "input", images: undefined, texts: undefined, videoTaskId: undefined, errorDetails: undefined },
                                   }
                                 : node,
                         ),
@@ -3937,7 +3896,7 @@ function InfiniteCanvasPage() {
                                       position: { x: node.position.x + node.width / 2 - nextSize.width / 2, y: node.position.y + node.height / 2 - nextSize.height / 2 },
                                       width: nextSize.width,
                                       height: nextSize.height,
-                                      metadata: { ...node.metadata, ...videoMetadata(video), errorDetails: undefined },
+                                      metadata: { ...node.metadata, ...videoMetadata(video), assetOrigin: "input", images: undefined, texts: undefined, videoTaskId: undefined, errorDetails: undefined },
                                   }
                                 : node,
                         ),
@@ -3959,6 +3918,9 @@ function InfiniteCanvasPage() {
                                       metadata: {
                                           ...node.metadata,
                                           ...imageMetadata(image),
+                                          assetOrigin: "input",
+                                          texts: undefined,
+                                          videoTaskId: undefined,
                                           errorDetails: undefined,
                                           freeResize: false,
                                           images: undefined,
@@ -4017,21 +3979,21 @@ function InfiniteCanvasPage() {
             && useAssetStore.getState().assets.some(current => current.id === asset.id);
         let node: CanvasNodeData;
         if (asset.kind === "text") {
-            node = { ...createCanvasNode(CanvasNodeType.Text, center, { content: asset.data.content, status: NODE_STATUS_SUCCESS }, { remember: false, inherit: false }), title: asset.title };
+            node = { ...createCanvasNode(CanvasNodeType.Text, center, { assetOrigin: "input", content: asset.data.content, status: NODE_STATUS_SUCCESS }, { remember: false, inherit: false }), title: asset.title };
         } else if (asset.kind === "video") {
             const url = await resolveMediaUrl(asset.data.storageKey, asset.data.url);
             if (!isCurrent()) return;
             if (!url) throw new Error(t("assets.downloadFailed"));
             const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
             const dimensions = fitNodeSize(asset.data.width || spec.width, asset.data.height || spec.height, VIDEO_NODE_MAX_WIDTH, VIDEO_NODE_MAX_HEIGHT);
-            node = { ...createCanvasNode(CanvasNodeType.Video, center, { content: url, storageKey: asset.data.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: asset.data.width, naturalHeight: asset.data.height, bytes: asset.data.bytes, mimeType: asset.data.mimeType }, { remember: false, inherit: false }), title: asset.title,
+            node = { ...createCanvasNode(CanvasNodeType.Video, center, { assetOrigin: "input", content: url, storageKey: asset.data.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: asset.data.width, naturalHeight: asset.data.height, bytes: asset.data.bytes, mimeType: asset.data.mimeType }, { remember: false, inherit: false }), title: asset.title,
                 ...dimensions, position: { x: center.x - dimensions.width / 2, y: center.y - dimensions.height / 2 } };
         } else if (asset.kind === "audio") {
             const url = await resolveMediaUrl(asset.data.storageKey, asset.data.url);
             if (!isCurrent()) return;
             if (!url) throw new Error(t("assets.downloadFailed"));
             node = {
-                ...createCanvasNode(CanvasNodeType.Audio, center, { content: url, storageKey: asset.data.storageKey, status: NODE_STATUS_SUCCESS, bytes: asset.data.bytes, mimeType: asset.data.mimeType, durationMs: asset.data.durationMs }, { remember: false, inherit: false }),
+                ...createCanvasNode(CanvasNodeType.Audio, center, { assetOrigin: "input", content: url, storageKey: asset.data.storageKey, status: NODE_STATUS_SUCCESS, bytes: asset.data.bytes, mimeType: asset.data.mimeType, durationMs: asset.data.durationMs }, { remember: false, inherit: false }),
                 title: asset.title,
             };
         } else {
@@ -4043,7 +4005,7 @@ function InfiniteCanvasPage() {
             const meta = stored.width > 0 && stored.height > 0 ? stored : await readImageMeta(stored.url);
             if (!isCurrent()) return;
             const dimensions = fitNodeSize(meta.width, meta.height);
-            node = { ...createCanvasNode(CanvasNodeType.Image, center, imageMetadata({ ...stored, width: meta.width, height: meta.height }), { remember: false, inherit: false }), title: asset.title,
+            node = { ...createCanvasNode(CanvasNodeType.Image, center, { ...imageMetadata({ ...stored, width: meta.width, height: meta.height }), assetOrigin: "input" }, { remember: false, inherit: false }), title: asset.title,
                 ...dimensions, position: { x: center.x - dimensions.width / 2, y: center.y - dimensions.height / 2 } };
             void ensureImagePreview(stored.storageKey);
         }
@@ -4108,6 +4070,7 @@ function InfiniteCanvasPage() {
     const handleGenerateNode = useCallback(
         async (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => {
             const sourceNode = nodesRef.current.find((node) => node.id === nodeId);
+            if (sourceNode && hasCanvasImageTask(sourceNode)) { await imageTasks.resume(sourceNode); return; }
             const creationOutput = sourceNode?.metadata?.creationOutput;
             if (creationOutput && ((creationOutput.revisionKind && creationOutput.revisionKind !== "candidate") || creationOutput.needsRevision || (sourceNode?.metadata?.status === "success" && (sourceNode.metadata.content || sourceNode.metadata.storageKey)))) {
                 message.warning("请在 Agent 无限创作的素材检查区重新生成，保留旧版并确认后采用。");
@@ -4146,7 +4109,7 @@ function InfiniteCanvasPage() {
                         : await requestGeneration({ ...generationConfig, count: "1" }, context.prompt, { signal: controller.signal }).then((items) => items[0]);
                     const uploaded = await uploadImage(image.dataUrl, { signal: controller.signal });
                     setNodes((prev) =>
-                        prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), prompt: scene, model: generationConfig.model, params: generationConfig.params, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)),
+                        prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", prompt: scene, model: generationConfig.model, params: generationConfig.params, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)),
                     );
                     setDialogNodeId(null);
                 } catch (error) {
@@ -4185,6 +4148,9 @@ function InfiniteCanvasPage() {
                 if (markSourceStatus) setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, ...(node.type === CanvasNodeType.Config ? {} : { prompt }), params: generationConfig.params, status: NODE_STATUS_LOADING, errorDetails: undefined } } : node)));
 
                 if (mode === "image") {
+                    const taskBaseUrl = imageTaskBaseUrl(generationConfig);
+                    if (taskBaseUrl) await ensureImageTaskSupport(taskBaseUrl);
+                    if (runController.signal.aborted || !assetInsertMountedRef.current) return;
                     const count = getGenerationCount(generationConfig.count);
                     const isConfigNode = sourceNode?.type === CanvasNodeType.Config;
                     const isImageNode = sourceNode?.type === CanvasNodeType.Image;
@@ -4230,7 +4196,7 @@ function InfiniteCanvasPage() {
                         },
                     };
 
-                    setNodes((prev) => [
+                    const nextImageNodes = (prev: CanvasNodeData[]): CanvasNodeData[] => [
                         ...prev.map((node) =>
                             node.id === nodeId
                                 ? isConfigNode
@@ -4258,21 +4224,32 @@ function InfiniteCanvasPage() {
                                               title: prompt.slice(0, 32) || "Prompt",
                                               width: parentConfig.width,
                                               height: parentConfig.height,
-                                              metadata: { ...node.metadata, content: prompt, prompt, status: NODE_STATUS_SUCCESS, fontSize: 14, errorDetails: undefined },
+                                              metadata: { ...node.metadata, assetOrigin: "input" as const, texts: undefined, content: prompt, prompt, status: NODE_STATUS_SUCCESS, fontSize: 14, errorDetails: undefined },
                                           }
                                 : node,
                         ),
                         ...(reuseImageNode ? [] : [rootNode]),
-                    ]);
-                    if (!reuseImageNode) setConnections((prev) => [...prev, ...(isImageNode
-                        ? buildGeneratedNodeConnections(nodeId, rootId, generationInputs, nodesRef.current, prev, nanoid, { referenceUrls: sourceNode?.metadata?.references })
-                        : [{ id: nanoid(), fromNodeId: nodeId, toNodeId: rootId }])]);
+                    ];
+                    if (taskBaseUrl) imageTasks.commit(nextImageNodes);
+                    else setNodes(nextImageNodes);
+                    if (!reuseImageNode) {
+                        const nextConnections = [...connectionsRef.current, ...(isImageNode
+                            ? buildGeneratedNodeConnections(nodeId, rootId, generationInputs, nodesRef.current, connectionsRef.current, nanoid, { referenceUrls: sourceNode?.metadata?.references })
+                            : [{ id: nanoid(), fromNodeId: nodeId, toNodeId: rootId }])];
+                        connectionsRef.current = nextConnections;
+                        setConnections(nextConnections);
+                    }
                     if (creationOutput?.revisionKind !== "candidate") {
                         setSelectedNodeIds(new Set([nodeId]));
                         setSelectedConnectionId(null);
                         setDialogNodeId(nodeId);
                     }
 
+                    if (taskBaseUrl) {
+                        await imageTasks.start({ nodeId: rootId, originNodeId: nodeId, imageIds, config: generationConfig, prompt: effectivePrompt, references: referenceImages });
+                        if (assetInsertMountedRef.current && count > 1) setExpandedBatchNodeIds(current => new Set(current).add(rootId));
+                        return;
+                    }
                     const controller = startGenerationRequest(rootId, nodeId, nodeId, runController, count);
                     let hasSuccess = false;
                     let successCount = 0;
@@ -4512,6 +4489,7 @@ function InfiniteCanvasPage() {
                     width: reuseTextNode ? sourceNode.width : textConfig.width,
                     height: reuseTextNode ? sourceNode.height : textConfig.height,
                     metadata: {
+                        assetOrigin: "generated",
                         prompt: effectivePrompt,
                         ...(sourceNode?.type === CanvasNodeType.Text ? { composerContent: prompt, generationInputPrompt } : {}),
                         status: NODE_STATUS_LOADING,
@@ -4639,7 +4617,7 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(null);
             }
         },
-        [completeVideoNodeTask, effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, startGenerationRequest, t],
+        [completeVideoNodeTask, effectiveConfig, finishGenerationRequest, imageTasks, isAiConfigReady, message, openConfigDialog, startGenerationRequest, t],
     );
     useEffect(() => {
         generateNodeRef.current = handleGenerateNode;
@@ -4647,18 +4625,25 @@ function InfiniteCanvasPage() {
 
     const handleRetryNode = useCallback(
         async (node: CanvasNodeData, imageId?: string) => {
+            if (hasCanvasImageTask(node)) { await imageTasks.resume(node); return; }
             if (node.metadata?.creationOutput && !hasResumableVideoTask(node)) {
                 message.warning("请在 Agent 无限创作的素材检查区填写修改要求并重生成，避免覆盖旧版。");
                 return;
             }
             if (node.type === MODEL3D_NODE_TYPE) {
+                if (node.metadata?.model3dTaskId && !node.metadata.model3dTaskNotFound) {
+                    await runModel3DTask(node.id, node.metadata.model3dEngine === "moge" ? "moge" : "idol", undefined, node.metadata.model3dTaskId);
+                    return;
+                }
                 const connection = connectionsRef.current.find((item) => item.toNodeId === node.id);
                 const source = connection ? nodesRef.current.find((item) => item.id === connection.fromNodeId) : null;
                 if (!source?.metadata?.content) {
                     message.error(t("canvas.projectPage.referenceMissing"));
                     return;
                 }
-                if (node.metadata?.model3dEngine === "moge") await runSceneTo3D(node.id, source);
+                if (node.metadata?.model3dTaskId && node.metadata.model3dTaskNotFound) {
+                    await runModel3DTask(node.id, node.metadata.model3dEngine === "moge" ? "moge" : "idol", source, node.metadata.model3dTaskId, true);
+                } else if (node.metadata?.model3dEngine === "moge") await runSceneTo3D(node.id, source);
                 else await runImageTo3D(node.id, source);
                 return;
             }
@@ -4733,7 +4718,7 @@ function InfiniteCanvasPage() {
                         },
                         { signal: controller.signal },
                     );
-                    setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, content: answer || streamed, prompt, status: NODE_STATUS_SUCCESS } } : item)));
+                    setNodes((prev) => prev.map((item) => (item.id === node.id ? { ...item, type: CanvasNodeType.Text, metadata: { ...item.metadata, assetOrigin: "generated", content: answer || streamed, texts: undefined, primaryTextId: undefined, prompt, status: NODE_STATUS_SUCCESS } } : item)));
                     return;
                 }
                 if (node.type === CanvasNodeType.Video) {
@@ -4773,6 +4758,19 @@ function InfiniteCanvasPage() {
                     return;
                 }
 
+                const retryTaskBase = imageTaskBaseUrl(generationConfig);
+                if (retryTaskBase) {
+                    await ensureImageTaskSupport(retryTaskBase, controller.signal);
+                    if (!assetInsertMountedRef.current || controller.signal.aborted) return;
+                    const slot = imageId || node.metadata?.primaryImageId || nanoid();
+                    imageTasks.commit(current => current.map(item => item.id === node.id ? { ...item, metadata: { ...item.metadata,
+                        images: item.metadata?.images?.some(i => i.id === slot)
+                            ? item.metadata.images.map(i => i.id === slot ? { ...i, status: NODE_STATUS_LOADING, errorDetails: undefined } : i)
+                            : [...(item.metadata?.images || []), { id: slot, status: NODE_STATUS_LOADING, content: "", naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "" }],
+                    } } : item));
+                    await imageTasks.start({ nodeId: node.id, originNodeId: sourceNode.id, imageIds: [slot], config: generationConfig, prompt, references: useReferenceImages ? retryImages : [] });
+                    return;
+                }
                 const image = useReferenceImages
                     ? await requestEdit(generationConfig, prompt, retryImages, { signal: controller.signal }).then((items) => items[0])
                     : await requestGeneration(generationConfig, prompt, { signal: controller.signal }).then((items) => items[0]);
@@ -4816,6 +4814,7 @@ function InfiniteCanvasPage() {
                                 primaryImageId: makePrimary ? retryImage.id : item.metadata?.primaryImageId,
                                 prompt,
                                 ...generationMetadata,
+                                assetOrigin: "generated",
                             },
                         };
                     }),
@@ -4845,7 +4844,7 @@ function InfiniteCanvasPage() {
                 setRunningNodeId(null);
             }
         },
-        [completeVideoNodeTask, effectiveConfig, finishGenerationRequest, isAiConfigReady, message, openConfigDialog, pollVideoNodeTask, runImageTo3D, runSceneTo3D, startGenerationRequest, t],
+        [completeVideoNodeTask, effectiveConfig, finishGenerationRequest, imageTasks, isAiConfigReady, message, openConfigDialog, pollVideoNodeTask, runImageTo3D, runModel3DTask, runSceneTo3D, startGenerationRequest, t],
     );
 
     const deleteBatchImage = useCallback((nodeId: string, imageId: string) => {
@@ -4881,7 +4880,7 @@ function InfiniteCanvasPage() {
                 },
             );
             const connection = { id: nanoid(), fromNodeId: sourceNode.id, toNodeId: configNode.id };
-            const nextNodes = nodesRef.current.map((item) => (item.id === sourceNode.id ? { ...item, metadata: { ...item.metadata, content: prompt, prompt, status: NODE_STATUS_SUCCESS } } : item)).concat(configNode);
+            const nextNodes = nodesRef.current.map((item) => (item.id === sourceNode.id ? { ...item, metadata: { ...item.metadata, assetOrigin: "input" as const, texts: undefined, content: prompt, prompt, status: NODE_STATUS_SUCCESS } } : item)).concat(configNode);
             const nextConnections = [...connectionsRef.current, connection];
             nodesRef.current = nextNodes;
             connectionsRef.current = nextConnections;
@@ -4895,7 +4894,7 @@ function InfiniteCanvasPage() {
     );
 
     const insertAssistantImage = useCallback(
-        async (image: CanvasAssistantImage) => {
+        async (image: CanvasAssistantImage, assetOrigin: "generated" | "input" = "generated") => {
             const storedImage = image.storageKey ? { url: image.dataUrl || (await resolveImageUrl(image.storageKey)), storageKey: image.storageKey, width: 1, height: 1, bytes: 0, mimeType: "image/png" } : await uploadImage(image.dataUrl);
             if (!storedImage.url) {
                 message.error(t("assets.downloadFailed"));
@@ -4913,7 +4912,7 @@ function InfiniteCanvasPage() {
                 position: { x: center.x - config.width / 2, y: center.y - config.height / 2 },
                 width: config.width,
                 height: config.height,
-                metadata: { ...imageMetadata({ ...storedImage, width: meta.width, height: meta.height }), prompt: image.prompt },
+                metadata: { ...imageMetadata({ ...storedImage, width: meta.width, height: meta.height }), assetOrigin, prompt: image.prompt },
             };
 
             setNodes((prev) => [...prev, node]);
@@ -4925,10 +4924,10 @@ function InfiniteCanvasPage() {
     );
 
     const insertAssistantText = useCallback(
-        (text: string, title?: string) => {
+        (text: string, title?: string, assetOrigin: "generated" | "input" = "generated") => {
             const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
             const node = {
-                ...createCanvasNode(CanvasNodeType.Text, center, { content: text, status: NODE_STATUS_SUCCESS }),
+                ...createCanvasNode(CanvasNodeType.Text, center, { content: text, assetOrigin, status: NODE_STATUS_SUCCESS }),
                 title: title || text.slice(0, 32) || "Assistant Text",
             };
 
@@ -4942,7 +4941,7 @@ function InfiniteCanvasPage() {
     const handleAssetInsert = useCallback(
         (payload: InsertAssetPayload) => {
             if (payload.kind === "text") {
-                insertAssistantText(payload.content, payload.title);
+                insertAssistantText(payload.content, payload.title, "input");
             } else if (payload.kind === "video") {
                 const spec = NODE_DEFAULT_SIZE[CanvasNodeType.Video];
                 const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
@@ -4957,21 +4956,21 @@ function InfiniteCanvasPage() {
                         position: { x: center.x - nextSize.width / 2, y: center.y - nextSize.height / 2 },
                         width: nextSize.width,
                         height: nextSize.height,
-                        metadata: { content: payload.url, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: payload.width, naturalHeight: payload.height },
+                        metadata: { assetOrigin: "input", content: payload.url, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS, naturalWidth: payload.width, naturalHeight: payload.height },
                     },
                 ]);
                 setSelectedNodeIds(new Set([id]));
             } else if (payload.kind === "audio") {
                 const center = screenToCanvas((containerRef.current?.getBoundingClientRect().left || 0) + size.width / 2, (containerRef.current?.getBoundingClientRect().top || 0) + size.height / 2);
                 const node = {
-                    ...createCanvasNode(CanvasNodeType.Audio, center, { content: payload.url, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS }),
+                    ...createCanvasNode(CanvasNodeType.Audio, center, { assetOrigin: "input", content: payload.url, storageKey: payload.storageKey, status: NODE_STATUS_SUCCESS }),
                     title: payload.title,
                 };
                 setNodes((prev) => [...prev, node]);
                 setSelectedNodeIds(new Set([node.id]));
                 setSelectedConnectionId(null);
             } else {
-                insertAssistantImage({ id: `asset-${Date.now()}`, prompt: payload.title, dataUrl: payload.dataUrl, storageKey: payload.storageKey });
+                insertAssistantImage({ id: `asset-${Date.now()}`, prompt: payload.title, dataUrl: payload.dataUrl, storageKey: payload.storageKey }, "input");
             }
         },
         [insertAssistantImage, insertAssistantText, screenToCanvas, size.height, size.width],
@@ -5065,7 +5064,7 @@ function InfiniteCanvasPage() {
                     setNodes((prev) =>
                         prev.map((item) =>
                             item.id === childId
-                                ? { ...item, metadata: { ...item.metadata, ...audioMetadata(audio), prompt: effectivePrompt, model: info.name, freeWorkflowId: info.id, status: NODE_STATUS_SUCCESS, errorDetails: undefined } }
+                                ? { ...item, metadata: { ...item.metadata, ...audioMetadata(audio), assetOrigin: "generated", prompt: effectivePrompt, model: info.name, freeWorkflowId: info.id, status: NODE_STATUS_SUCCESS, errorDetails: undefined } }
                                 : item.id === nodeId
                                   ? { ...item, metadata: { ...item.metadata, status: NODE_STATUS_SUCCESS, errorDetails: undefined } }
                                   : item,
@@ -5174,6 +5173,7 @@ function InfiniteCanvasPage() {
                                       metadata: {
                                           ...item.metadata,
                                           ...imageMetadata(firstUploaded),
+                                          assetOrigin: "generated",
                                           images: uploadedItems,
                                           primaryImageId: uploadedItems[0].id,
                                           prompt: effectivePrompt,
@@ -5384,13 +5384,14 @@ function InfiniteCanvasPage() {
 
     const hasActiveGeneration = useCallback(
         (nodeId: string) => {
+            if (imageTasks.isActive(nodeId) || nodesRef.current.some(n => hasCanvasImageTask(n) && (n.id === nodeId || n.metadata?.imageTaskOriginId === nodeId))) return true;
             if (runningNodeId === nodeId) return true;
             for (const request of generationRequestsRef.current.values()) {
                 if (request.targetNodeId === nodeId || request.originNodeId === nodeId || request.runningNodeId === nodeId) return true;
             }
             return false;
         },
-        [runningNodeId],
+        [imageTasks, runningNodeId],
     );
 
     // ── 短剧 / 自动化 运行时编排（上游 v0.25.x）──────────────────────────
@@ -5560,7 +5561,7 @@ function InfiniteCanvasPage() {
                     position: { x: baseX, y: dramaNode.position.y + task.index * (height + gap) },
                     width,
                     height,
-                    metadata: { content, prompt: content, status: NODE_STATUS_SUCCESS, fontSize: 13 },
+                    metadata: { assetOrigin: "generated", content, prompt: content, status: NODE_STATUS_SUCCESS, fontSize: 13 },
                 };
                 task.storyNode = storyNode;
                 newNodes.push(storyNode);
@@ -5630,7 +5631,7 @@ function InfiniteCanvasPage() {
                         : await requestGeneration(frameConfig, framePrompt, { signal: controller.signal }).then((items) => items[0]);
                     if (!image) throw new Error("首帧没有返回图片");
                     const uploaded = await uploadImage(image.dataUrl, { signal: controller.signal });
-                    setNodes((prev) => prev.map((node) => (node.id === frameNode.id ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)));
+                    setNodes((prev) => prev.map((node) => (node.id === frameNode.id ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)));
                     finishGenerationRequest(frameNode.id, controller);
                     save(updateDramaRunItem(current, shot.shotNumber, { frameNodeId: frameNode.id, lastError: undefined }));
                     await waitAutomationRender();
@@ -5949,7 +5950,7 @@ function InfiniteCanvasPage() {
                     position: { x: baseX, y: baseY + index * (height + gap) },
                     width,
                     height,
-                    metadata: { content, prompt: content, status: NODE_STATUS_SUCCESS, fontSize: 13 },
+                    metadata: { assetOrigin: "generated", content, prompt: content, status: NODE_STATUS_SUCCESS, fontSize: 13 },
                 };
             });
             const connectionsToAdd: CanvasConnection[] = nodesToAdd.map((node) => ({ id: nanoid(), fromNodeId: dramaNode.id, toNodeId: node.id, role: "lineage" }));
@@ -6148,7 +6149,7 @@ function InfiniteCanvasPage() {
                             : await requestGeneration(frameConfig, framePrompt, { signal: controller.signal }).then((items) => items[0]);
                         if (!image) throw new Error("首帧没有返回图片");
                         const uploaded = await uploadImage(image.dataUrl, { signal: controller.signal });
-                        setNodes((prev) => prev.map((node) => (node.id === frameNode.id ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)));
+                        setNodes((prev) => prev.map((node) => (node.id === frameNode.id ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node)));
                         finishGenerationRequest(frameNode.id, controller);
                         run = updateDramaRunItem(run, shot.shotNumber, { frameNodeId: frameNode.id, lastError: undefined });
                         saveDramaRun(dramaNode, episodeId, run);
@@ -6628,7 +6629,7 @@ function InfiniteCanvasPage() {
                     setNodes((prev) =>
                         prev.map((node) =>
                             node.id === item.node.id
-                                ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), status: NODE_STATUS_SUCCESS, generationType: "generation", imageMode: "t2i", model: imageModel, size: imageConfig.size, prompt: item.prompt } }
+                                ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", status: NODE_STATUS_SUCCESS, generationType: "generation", imageMode: "t2i", model: imageModel, size: imageConfig.size, prompt: item.prompt } }
                                 : node,
                         ),
                     );
@@ -6752,7 +6753,7 @@ function InfiniteCanvasPage() {
                 const image = await requestGeneration(imageConfig, prompt, { signal: controller.signal }).then((items) => items[0]);
                 if (!image) throw new Error("没有返回图片");
                 const uploaded = await uploadImage(image.dataUrl, { signal: controller.signal });
-                setNodes((prev) => prev.map((candidate) => (candidate.id === node.id ? { ...candidate, metadata: { ...candidate.metadata, ...imageMetadata(uploaded), status: NODE_STATUS_SUCCESS } } : candidate)));
+                setNodes((prev) => prev.map((candidate) => (candidate.id === node.id ? { ...candidate, metadata: { ...candidate.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", status: NODE_STATUS_SUCCESS } } : candidate)));
                 setStageState({ state: "done", error: undefined, imageUrl: uploaded.url });
                 finishGenerationRequest(node.id, controller);
             } catch (error) {
@@ -6894,7 +6895,7 @@ function InfiniteCanvasPage() {
                     position: { x: textSlot.x, y: textSlot.y },
                     width: textSlot.width,
                     height: textSlot.height,
-                    metadata: { content: formatPageCard(page), prompt: page.layout.summary, status: NODE_STATUS_SUCCESS, fontSize: 12 },
+                    metadata: { assetOrigin: "generated", content: formatPageCard(page), prompt: page.layout.summary, status: NODE_STATUS_SUCCESS, fontSize: 12 },
                 });
             }
             let imageNodeId = page.imageNodeId;
@@ -7070,7 +7071,7 @@ function InfiniteCanvasPage() {
                 setNodes((prev) =>
                     prev.map((item) =>
                         item.id === node.id
-                            ? { ...item, metadata: { ...item.metadata, ...imageMetadata(uploaded), status: NODE_STATUS_SUCCESS, generationType: "generation", model: mossModel, size: "1280x720", prompt } }
+                            ? { ...item, metadata: { ...item.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", status: NODE_STATUS_SUCCESS, generationType: "generation", model: mossModel, size: "1280x720", prompt } }
                             : item,
                     ),
                 );
@@ -7199,7 +7200,7 @@ function InfiniteCanvasPage() {
                 setNodes((prev) =>
                     prev.map((item) =>
                         item.id === node.id
-                            ? { ...item, metadata: { ...item.metadata, ...imageMetadata(uploaded), status: NODE_STATUS_SUCCESS, generationType: "generation", model: mossModel, size: "1024x768", prompt } }
+                            ? { ...item, metadata: { ...item.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", status: NODE_STATUS_SUCCESS, generationType: "generation", model: mossModel, size: "1024x768", prompt } }
                             : item,
                     ),
                 );
@@ -7293,7 +7294,7 @@ function InfiniteCanvasPage() {
                                   width: imageNode.width,
                                   height: imageNode.height,
                                   position: imageNode.position,
-                                  metadata: { ...node.metadata, ...imageMetadata(uploaded), generationType: "generation", imageMode: "t2i", layout, model: imageConfig.model, size: imageConfig.size, prompt: layout.summary },
+                                  metadata: { ...node.metadata, ...imageMetadata(uploaded), assetOrigin: "generated", generationType: "generation", imageMode: "t2i", layout, model: imageConfig.model, size: imageConfig.size, prompt: layout.summary },
                               }
                             : node,
                     ),
@@ -8120,6 +8121,8 @@ function InfiniteCanvasPage() {
                     connectedNodes={connectedNodesByNodeId.get(panelNode.id) || []}
                     onPromptChange={handleNodePromptChange}
                     onConfigChange={handleConfigNodeChange}
+                    onStartPromptOptimization={startPromptOptimization}
+                    onStopPromptOptimization={stopPromptOptimization}
                     onGenerate={handleGenerateNode}
                     onStop={confirmStopGeneration}
                     onDisconnectReference={disconnectNodeReference}
@@ -8127,6 +8130,7 @@ function InfiniteCanvasPage() {
                     onOpenMaskEditor={(nodeId) => setMaskEditNodeId(nodeId)}
                     onOpenOutpaintEditor={(nodeId) => setOutpaintNodeId(nodeId)}
                     onOpenMossLayoutEditor={(nodeId) => setMossLayoutNodeId(nodeId)}
+                    onTo3D={(nodeId) => setTo3dChoiceNodeId(nodeId)}
                     modeOverride={getNodeDefinition(panelNode.type)?.useBuiltinPanel?.mode}
                     onImageSettingsOpenChange={(open) => {
                         setNodeImageSettingsOpen(open);
@@ -8134,7 +8138,7 @@ function InfiniteCanvasPage() {
                     }}
                 />
             ),
-        [addDramaStage, automationRunningIds, clearDramaPause, configInputsById, confirmStopGeneration, connectedNodesByNodeId, disconnectNodeReference, focusNode, generateDramaStoryboards, generateFreeCard, handleConfigNodeChange, handleGenerateNode, handleNodePromptChange, hasActiveGeneration, mentionReferencesByNodeId, nodes, pauseDramaCreation, renderPluginPanel, retryAutomation, setDramaSceneRefMode, startAutomation, startDramaCreation, startNodeReferenceSelection, stopAutomation],
+        [addDramaStage, automationRunningIds, clearDramaPause, configInputsById, confirmStopGeneration, connectedNodesByNodeId, disconnectNodeReference, focusNode, generateDramaStoryboards, generateFreeCard, handleConfigNodeChange, handleGenerateNode, handleNodePromptChange, hasActiveGeneration, mentionReferencesByNodeId, nodes, pauseDramaCreation, renderPluginPanel, retryAutomation, setDramaSceneRefMode, startAutomation, startDramaCreation, startNodeReferenceSelection, startPromptOptimization, stopPromptOptimization, stopAutomation],
     );
 
     const renderNodeContentPanel = useCallback(
@@ -8198,7 +8202,7 @@ function InfiniteCanvasPage() {
 
     return (
         <main className="flex h-full min-h-0 overflow-hidden" style={{ background: theme.canvas.background, color: theme.node.text }}>
-            <CanvasSidePanel nodes={nodes} selectedNodeIds={selectedNodeIds} onFocusNode={focusNode} onPreviewNode={setPreviewNodeId} onPreviewImage={handleSidebarPreviewImage} onHoverNode={handleSidebarHoverNode} onHoverImage={handleSidebarHoverImage} onInsertAsset={handleAssetInsert} onAddFreeCard={addFreeCardFromLibrary} onApplyStyleRecipe={applyStyleRecipe} onApplyWorkflowApp={applyWorkflowApp} />
+            <CanvasSidePanel nodes={nodes} selectedNodeIds={selectedNodeIds} onFocusNode={focusNode} onPreviewNode={setPreviewNodeId} onPreviewImage={handleSidebarPreviewImage} onHoverNode={handleSidebarHoverNode} onHoverImage={handleSidebarHoverImage} onInsertAsset={handleAssetInsert} onAddFreeCard={addFreeCardFromLibrary} onApplyWorkflowApp={applyWorkflowApp} />
             <section className="relative min-w-0 flex-1 overflow-hidden">
                 <CanvasTopBar
                     title={currentProject?.title || t("canvas.projectPage.untitledCanvas")}
@@ -8220,7 +8224,6 @@ function InfiniteCanvasPage() {
                     onUndo={undoCanvas}
                     onRedo={redoCanvas}
                     agentOpen={agentPanelOpen}
-                    compactAgentStatus={{ connected: localAgentConnected, enabled: localAgentEnabled, activity: localAgentActivity }}
                     onToggleAgent={toggleAgentPanel}
                     onOpenGuide={() => setOnboardingOpen(true)}
                 />
@@ -8450,31 +8453,6 @@ function InfiniteCanvasPage() {
                         onBatchDownload={() => void downloadSelectedMedia()}
                     />
                 ) : null}
-
-                <CanvasToolbar
-                    selectedCount={selectedNodeIds.size}
-                    canvasTool={canvasTool}
-                    onFocusSelected={focusSelectedNode}
-                    canUndo={historyState.canUndo}
-                    canRedo={historyState.canRedo}
-                    backgroundMode={backgroundMode}
-                    showImageInfo={showImageInfo}
-                    onAddImage={() => createNode(CanvasNodeType.Image)}
-                    onAddVideo={() => createNode(CanvasNodeType.Video)}
-                    onAddAudio={() => createNode(CanvasNodeType.Audio)}
-                    onAddText={() => createNode(CanvasNodeType.Text)}
-                    onAddFreeCard={() => createNode(CanvasNodeType.FreeCard)}
-                    onAddGroup={() => createNode(CanvasNodeType.Group)}
-                    onAddExtensionNode={(type) => createNode(type)}
-                    onUndo={undoCanvas}
-                    onRedo={redoCanvas}
-                    onUpload={() => handleUploadRequest()}
-                    onDelete={() => deleteNodes(new Set(selectedNodeIds))}
-                    onClear={() => setClearConfirmOpen(true)}
-                    onCanvasToolChange={setCanvasTool}
-                    onBackgroundModeChange={setBackgroundMode}
-                    onShowImageInfoChange={setShowImageInfo}
-                />
 
                 {isMiniMapOpen ? <Minimap nodes={nodes} viewport={viewport} viewportSize={size} onViewportChange={setViewport} /> : null}
 

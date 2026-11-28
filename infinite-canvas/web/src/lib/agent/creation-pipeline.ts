@@ -157,7 +157,7 @@ export function guardCreationOps(ops: CanvasAgentOp[], nodes: CanvasNodeData[], 
         return n;
     };
     const cleanMetadata = (metadata: CanvasNodeMetadata = {}) => {
-        for (const key of ["status", "storageKey", "images", "texts", "primaryImageId", "videoTaskId", "creationOutput", "creationPipeline", "agentCreation", "workbenchKind", "previewUrl", "references"] as const) if (key in metadata) throw new Error(`Agent 不得写入受保护字段 ${key}。`);
+        for (const key of ["status", "storageKey", "images", "texts", "primaryImageId", "videoTaskId", "imageTasks", "imageTaskOriginId", "creationOutput", "creationPipeline", "agentCreation", "workbenchKind", "previewUrl", "references"] as const) if (key in metadata) throw new Error(`Agent 不得写入受保护字段 ${key}。`);
         if (allowedType !== "text" && "content" in metadata) throw new Error("媒体 content 只能由真实生成结果写入。");
         return metadata;
     };

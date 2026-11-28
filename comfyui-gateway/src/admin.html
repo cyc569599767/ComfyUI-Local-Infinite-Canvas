@@ -20,6 +20,20 @@
     --bad: oklch(0.64 0.20 25);
     --radius: 10px;
   }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg: #f6f7fb;
+    --panel: #ffffff;
+    --panel-2: #f0f2f7;
+    --fg: #182033;
+    --muted: #68758d;
+    --border: rgba(24, 32, 51, 0.14);
+    --border-strong: rgba(24, 32, 51, 0.24);
+    --primary: #526fc5;
+    --primary-fg: #ffffff;
+    --ok: #16724c;
+    --bad: #b42318;
+  }
   * { box-sizing: border-box; }
   html, body { margin: 0; background: var(--bg); }
   body {
@@ -292,6 +306,22 @@
   </div>
 </main>
 
+<script>
+(function () {
+  var bridge = window.infiniteCanvasDesktop;
+  function applyTheme(value) {
+    var theme = value === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme;
+  }
+  if (bridge) {
+    bridge.getTheme().then(applyTheme).catch(function () {});
+    bridge.onThemeChange(applyTheme);
+  } else {
+    applyTheme(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+  }
+})();
+</script>
 <script>
 (function () {
   var $ = function (id) { return document.getElementById(id); };

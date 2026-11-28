@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { memo, useEffect, useId, useState, type ReactNode } from "react";
 import { App, Button, Image, Modal, Popover } from "antd";
 import { Brain, CheckCircle2, ChevronDown, ChevronRight, Circle, CircleAlert, Copy, ExternalLink, FilePenLine, FileText, FolderOpen, ListChecks, LoaderCircle, RefreshCw, Search, ShieldAlert, TerminalSquare, Trash2, Wrench, XCircle } from "lucide-react";
 import { Streamdown, type LinkSafetyModalProps } from "streamdown";
@@ -117,7 +117,7 @@ type AgentChatMessageProps = {
     regenerateDisabled?: boolean;
 };
 
-export function AgentChatMessage({ item, theme, onRejectTool, onApproveTool, onRegenerate, onDelete, actionsDisabled = false, regenerateDisabled = false }: AgentChatMessageProps) {
+export const AgentChatMessage = memo(function AgentChatMessage({ item, theme, onRejectTool, onApproveTool, onRegenerate, onDelete, actionsDisabled = false, regenerateDisabled = false }: AgentChatMessageProps) {
     const { t } = useTranslation();
     const copyText = useCopyText();
     const isUser = item.role === "user";
@@ -203,7 +203,7 @@ export function AgentChatMessage({ item, theme, onRejectTool, onApproveTool, onR
             </div>
         </div>
     );
-}
+});
 
 function AgentReasoningBlock({ reasoning, theme, live }: { reasoning: string; theme: (typeof canvasThemes)[keyof typeof canvasThemes]; live?: boolean }) {
     const { t } = useTranslation();

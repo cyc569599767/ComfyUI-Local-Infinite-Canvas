@@ -4,8 +4,8 @@ import { BookOpen, Keyboard, Puzzle, Settings2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { AnimatedThemeToggler } from "@/components/ui/animated-theme-toggler";
-import { DonationPopover } from "@/components/layout/donation-popover";
 import { GitHubLink } from "@/components/layout/github-link";
+import { DonationPopover } from "@/components/layout/donation-popover";
 import { VersionReleaseModal } from "@/components/layout/version-release-modal";
 import { LOCAL_ONLY } from "@/constant/app-mode";
 import { DOCS_URL } from "@/constant/env";
@@ -20,9 +20,10 @@ type UserStatusActionsProps = {
     variant?: "default" | "canvas";
     onOpenShortcuts?: () => void;
     onOpenPlugins?: () => void;
+    showDonation?: boolean;
 };
 
-export function UserStatusActions({ showConfig = true, variant = "default", onOpenShortcuts, onOpenPlugins }: UserStatusActionsProps) {
+export function UserStatusActions({ showConfig = true, variant = "default", onOpenShortcuts, onOpenPlugins, showDonation = true }: UserStatusActionsProps) {
     const { i18n, t } = useTranslation();
     const theme = useThemeStore((state) => state.theme);
     const setTheme = useThemeStore((state) => state.setTheme);
@@ -39,7 +40,6 @@ export function UserStatusActions({ showConfig = true, variant = "default", onOp
 
     return (
         <div className="inline-flex shrink-0 items-center gap-1">
-            <DonationPopover variant={variant} />
             {onOpenPlugins && !LOCAL_ONLY ? (
                 <button type="button" className={naturalIconClass} style={iconStyle} onClick={onOpenPlugins} aria-label={t("topNav.plugins")} title={t("topNav.plugins")}>
                     <Puzzle className="size-4" />
@@ -68,6 +68,7 @@ export function UserStatusActions({ showConfig = true, variant = "default", onOp
                     <Keyboard className="size-4" />
                 </button>
             ) : null}
+            {showDonation ? <DonationPopover variant={variant} /> : null}
         </div>
     );
 }

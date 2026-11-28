@@ -3,6 +3,16 @@
 declare const __APP_VERSION__: string;
 declare const __APP_RELEASES__: import("@/lib/release").ReleaseInfo[];
 
+interface InfiniteCanvasDesktopThemeBridge {
+    getTheme: () => Promise<"light" | "dark">;
+    setTheme: (theme: "light" | "dark") => Promise<"light" | "dark">;
+    onThemeChange: (callback: (theme: "light" | "dark") => void) => () => void;
+}
+
+interface Window {
+    infiniteCanvasDesktop?: InfiniteCanvasDesktopThemeBridge;
+}
+
 interface ImportMetaEnv {
     // Comma-separated local development plugin URLs, refetched on every startup without caching or persistence.
     readonly VITE_DEV_PLUGINS?: string;

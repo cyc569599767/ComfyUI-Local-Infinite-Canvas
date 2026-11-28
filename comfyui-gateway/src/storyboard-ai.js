@@ -8,6 +8,7 @@
  * 不偷偷返回半成品——半成品分镜比没有更浪费时间。
  */
 import { cloudChat } from "./prompt-optimizer.js";
+import { resolveLocalLlmModel } from "./local-llm.js";
 
 const MAX_STORY_CHARS = 12000;
 const MAX_SHOTS = 60;
@@ -299,7 +300,7 @@ function describeHistoryError(entry) {
   return parts.join("；");
 }
 
-export function createStoryboardAi({ logger, comfy = null, localModel = "Qwen3.5-9B-Q4_K_M.gguf" } = {}) {
+export function createStoryboardAi({ logger, comfy = null, localModel } = {}) {
   /**
    * 走本机 ComfyUI 的 llama.cpp 节点做拆解。
    *
@@ -311,10 +312,11 @@ export function createStoryboardAi({ logger, comfy = null, localModel = "Qwen3.5
     if (!comfy) {
       throw new StoryboardAiError("本地拆解不可用：网关没有连接 ComfyUI", { status: 503, code: "storyboard_ai_no_comfy" });
     }
+    const selectedModel = await resolveLocalLlmModel(localModel);
     const workflow = {
       "1": {
         class_type: "llama_cpp_model_loader",
-        inputs: { model: localModel, mmproj: "None", chat_handler: "None", n_ctx: 16384, vram_limit: -1, image_min_tokens: 0, image_max_tokens: 0, load_mtp: false },
+        inputs: { model: selectedModel, mmproj: "None", chat_handler: "None", n_ctx: 16384, vram_limit: -1, image_min_tokens: 0, image_max_tokens: 0, load_mtp: false },
         _meta: { title: "Storyboard LLM" },
       },
       // 必须挂 parameters：不挂时 max_tokens 用节点默认 1024，

@@ -110,6 +110,34 @@ test("SelfLift stage one keeps room for the high-res stage", async () => {
   }
 });
 
+test("executing tracks actual nodes, isolates prompts, and clears ended nodes", async () => {
+  const original = globalThis.WebSocket;
+  globalThis.WebSocket = FakeWebSocket;
+  const hub = createPreviewHub({ comfyUrl: "http://127.0.0.1:8188" });
+  try {
+    await hub.ensure("drama-client");
+    const socket = FakeWebSocket.instances.at(-1);
+    socket.message({ type: "executing", data: { prompt_id: "drama", node: "1" } });
+    hub.bindPrompt("drama-client", "drama", { plan: { total: 0, steps: {} } });
+    assert.equal(hub.getProgress("drama").nodeId, "1");
+    assert.equal(hub.getProgress("drama").state, "running");
+    socket.message({ type: "executing", data: { prompt_id: "other", node: "3" } });
+    assert.equal(hub.getProgress("drama").nodeId, "1");
+    socket.message({ type: "execution_cached", data: { prompt_id: "drama", nodes: ["3"] } });
+    assert.equal(hub.getProgress("drama").nodeId, "1");
+    socket.message({ type: "executing", data: { prompt_id: "drama", node: "3" } });
+    assert.equal(hub.getProgress("drama").nodeId, "3");
+    socket.message({ type: "executing", data: { prompt_id: "drama", node: null } });
+    assert.equal(hub.getProgress("drama").state, "waiting");
+    assert.equal(hub.getProgress("drama").nodeId, null);
+    socket.message({ type: "execution_success", data: { prompt_id: "drama" } });
+    assert.equal(hub.getProgress("drama").state, "done");
+  } finally {
+    FakeWebSocket.instances.at(-1).close();
+    globalThis.WebSocket = original;
+  }
+});
+
 test("preview step metadata is used when the workflow has no sampler plan", async () => {
   const original = globalThis.WebSocket;
   globalThis.WebSocket = FakeWebSocket;

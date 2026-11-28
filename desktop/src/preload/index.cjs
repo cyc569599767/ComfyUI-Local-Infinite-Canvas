@@ -5,6 +5,13 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('desktop', {
   getRuntimeInfo: () => ipcRenderer.invoke('app:get-runtime-info'),
   getState: () => ipcRenderer.invoke('app:get-state'),
+  getTheme: () => ipcRenderer.invoke('app:get-theme'),
+  setTheme: (theme) => ipcRenderer.invoke('app:set-theme', theme),
+  onThemeChange: (callback) => {
+    const listener = (_event, theme) => callback(theme);
+    ipcRenderer.on('app:theme', listener);
+    return () => ipcRenderer.removeListener('app:theme', listener);
+  },
   getConfig: () => ipcRenderer.invoke('app:get-config'),
   saveConfig: (config) => ipcRenderer.invoke('app:save-config', config),
   chooseComfy: () => ipcRenderer.invoke('app:choose-comfy'),

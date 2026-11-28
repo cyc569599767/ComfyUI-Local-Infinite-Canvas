@@ -144,6 +144,7 @@ export function createVideoInterpolator({ config, logger } = {}) {
           if (files.length) {
             const file = files[0];
             const viewed = await comfy.view({ filename: file.filename, subfolder: file.subfolder || "", type: file.type || "output" });
+            await comfy.registerGeneratedOutput?.({ file, buffer: viewed.buffer, promptId, requestId });
             logger?.info?.(`video interpolation ${factor}x ${promptId} ${Date.now() - started}ms`);
             onProgress?.({ phase: "completed", progress: 0.99 });
             return { buffer: viewed.buffer, filename: file.filename, mimeType: viewed.contentType || "video/mp4" };

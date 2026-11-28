@@ -1,7 +1,23 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { applyApprovedCanvasOps } from "../src/lib/agent-chat-lifecycle";
+import { applyApprovedCanvasOps, createStreamPatchBatcher } from "../src/lib/agent-chat-lifecycle";
 import type { CanvasAgentOp, CanvasAgentSnapshot } from "../src/lib/canvas/canvas-agent-ops";
+
+test("流式UI增量只保留最新字段，千次更新只派发一次，收尾同步flush", () => {
+    const timers = new Map<number, () => void>(); let seq = 0;
+    const applied: unknown[] = [];
+    const batch = createStreamPatchBatcher<{ text: string; reasoning: string }>({ apply: (id, patch) => applied.push({ id, patch }), schedule: (callback) => { timers.set(++seq, callback); return seq as never; }, cancel: (timer) => { timers.delete(timer as unknown as number); } });
+    for (let i = 0; i < 1000; i++) batch.stage("a", { text: `完整正文${i}` });
+    batch.stage("a", { reasoning: "完整分析" });
+    expect(timers.size).toBe(1); expect(applied).toHaveLength(0);
+    batch.flush();
+    expect(applied).toEqual([{ id: "a", patch: { text: "完整正文999", reasoning: "完整分析" } }]);
+    expect(timers.size).toBe(0);
+    batch.stage("b", { text: "下一条" }); batch.stage("c", { text: "另一条" }); batch.flush();
+    expect(applied).toHaveLength(3);
+    expect(applied[1]).toEqual({ id: "b", patch: { text: "下一条" } });
+    expect(applied[2]).toEqual({ id: "c", patch: { text: "另一条" } });
+});
 
 const ops: CanvasAgentOp[] = [{ type: "add_node", nodeType: "text", title: "approved fixture" }];
 function context(projectId: string, writes: string[], label: string) {

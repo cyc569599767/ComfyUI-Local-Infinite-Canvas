@@ -11,7 +11,9 @@ import { imageToDataUrl } from "@/services/image-storage";
 import { imageSizePresets, inferMediaScale } from "@/lib/media-size";
 import { publishStepProgress } from "@/services/api/step-progress";
 import { noteGatewayError } from "@/services/api/gateway-status";
-import { resolveGatewayAssetUrl } from "@/services/api/gateway-assets";
+import { createModel3DTaskId, submitModel3DTask, toImageTo3DResult, toSceneTo3DResult, type Model3DRequestOptions } from "./model3d-task";
+import { submitPromptOptimizeTask, type PromptOptimizeRequestOptions } from "./prompt-optimize-task";
+import { submitImageTask, waitForImageTask, type ImageTaskReference, type ImageTaskOptions } from "./image-task";
 import type { ReferenceImage } from "@/types/image";
 
 // 本地网关断线时把错误汇总给统一重连提示，避免每个节点各弹一条。
@@ -107,7 +109,12 @@ type GeminiPayload = {
     promptFeedback?: { blockReason?: string };
 };
 type GeminiStreamState = { buffer: string; text: string; toolCalls: ResponseToolCall[]; error?: string };
-type RequestOptions = { signal?: AbortSignal; params?: Record<string, unknown>; negative?: string };
+type RequestOptions = { signal?: AbortSignal; params?: Record<string, unknown>; negative?: string; task?: ImageTaskReference; onTaskProgress?: ImageTaskOptions["onProgress"]; onTaskSubmitting?: () => Promise<void>; submitOnly?: boolean };
+
+export function imageTaskBaseUrl(config: AiConfig): string {
+    const resolved = resolveModelRequestConfig(config, config.model || config.imageModel);
+    return !resolveModelScript(config, config.model || config.imageModel) && resolved.apiFormat !== "gemini" && isLocalGatewayUrl(resolved.baseUrl) ? new URL(resolved.baseUrl).origin : "";
+}
 
 const IMAGE_QUALITY_VALUES = ["low", "medium", "high", "xhigh", "max"];
 const DEFAULT_IMAGE_SHORT_SIDE = 1024;
@@ -220,13 +227,14 @@ function parseImageDimensions(value: string) {
     return { width: Number(match[1]), height: Number(match[2]) };
 }
 
-function validateImageSize(width: number, height: number) {
+function validateImageSize(width: number, height: number, nativeLocal = false) {
     if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) throw new Error(apiText("positiveImageDimensions"));
     if (width % IMAGE_SIZE_STEP !== 0 || height % IMAGE_SIZE_STEP !== 0) throw new Error(apiText("imageDimensionStep"));
     if (Math.max(width, height) > IMAGE_MAX_EDGE) throw new Error(apiText("imageEdgeLimit"));
     if (Math.max(width, height) / Math.min(width, height) > IMAGE_MAX_RATIO) throw new Error(apiText("imageRatioLimit"));
     const pixels = width * height;
-    if (pixels < IMAGE_MIN_PIXELS || pixels > IMAGE_MAX_PIXELS) throw new Error(apiText("imagePixelLimit"));
+    // 本地 Qwen/Krea latent 支持小尺寸，不套用云端图像 API 的最小像素限制。
+    if (pixels < (nativeLocal ? 256 * 256 : IMAGE_MIN_PIXELS) || pixels > IMAGE_MAX_PIXELS) throw new Error(apiText("imagePixelLimit"));
 }
 
 function alignImageDimensions(width: number, height: number) {
@@ -236,13 +244,14 @@ function alignImageDimensions(width: number, height: number) {
     };
 }
 
-function resolveRequestSize(size: string) {
+function resolveRequestSize(size: string, config?: AiConfig) {
     const value = size.trim();
     if (!value || value.toLowerCase() === "auto") return undefined;
     const dimensions = parseImageDimensions(value);
     if (dimensions) {
         const aligned = alignImageDimensions(dimensions.width, dimensions.height);
-        validateImageSize(aligned.width, aligned.height);
+        const nativeLocal = Boolean(config && isLocalGatewayUrl(config.baseUrl) && /^(?:[^:]+::)?image-(?:qwen21(?:-anime-to-real(?:-local6)?)?|krea2-turbo)$/.test(config.model));
+        validateImageSize(aligned.width, aligned.height, nativeLocal);
         return `${aligned.width}x${aligned.height}`;
     }
     if (value.includes(":")) return resolveSize(value);
@@ -769,7 +778,7 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
     const script = resolveModelScript(config, config.model || config.imageModel);
     if (script) {
         const quality = normalizeQuality(config.quality);
-        const requestSize = resolveRequestSize(config.size);
+        const requestSize = resolveRequestSize(config.size, requestConfig);
         const background = normalizeBackground(config.background);
         try {
             const result = await runModelPlugin({
@@ -793,13 +802,23 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
             throw new Error(readAxiosError(error, apiText("requestFailed")));
         }
     }
-    const requestSize = resolveRequestSize(config.size);
+    const requestSize = resolveRequestSize(config.size, requestConfig);
     const background = normalizeBackground(config.background);
     const imageMode = config.imageMode || (channelModelOf(config, requestConfig.model)?.model?.workflowId === "image-qwen21" ? "t2i" : "");
     const requestParams = { ...(options?.params ?? requestConfig.params ?? {}) };
     if (imageMode === "layout" && config.layout) {
         requestParams.layout = config.layout;
         requestParams.layoutEnabled = true;
+    }
+    if (options?.task) {
+        await options.onTaskSubmitting?.();
+        await submitImageTask(options.task, "/images/generations", {
+            model: requestConfig.model, prompt: withSystemPrompt(requestConfig, prompt), n,
+            ...(requestSize ? { size: requestSize } : {}), ...(background ? { background } : {}),
+            ...(imageMode ? { mode: imageMode } : {}), params: requestParams,
+            ...(options.negative ? { negative: options.negative } : {}), response_format: "url", output_format: IMAGE_OUTPUT_FORMAT,
+        }, options.signal);
+        return options.submitOnly ? [] : waitForImageTask(options.task, { signal: options.signal, onProgress: options.onTaskProgress });
     }
     const requestId = `img_${nanoid()}`;
     const detachCancel = attachLocalCancel(requestConfig, requestId, options?.signal);
@@ -844,7 +863,7 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     const script = resolveModelScript(config, config.model || config.imageModel);
     if (script) {
         const quality = normalizeQuality(config.quality);
-        const requestSize = resolveRequestSize(config.size);
+        const requestSize = resolveRequestSize(config.size, requestConfig);
         const background = normalizeBackground(config.background);
         const refs = await Promise.all(references.map((image) => imageToDataUrl(image)));
         try {
@@ -870,11 +889,12 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
         }
     }
 
-    const requestSize = resolveRequestSize(config.size);
+    const requestSize = resolveRequestSize(config.size, requestConfig);
     const background = normalizeBackground(config.background);
     const formData = new FormData();
     formData.set("model", requestConfig.model);
     formData.set("prompt", withSystemPrompt(requestConfig, requestPrompt));
+    if (options?.negative !== undefined) formData.set("negative", options.negative);
     formData.set("n", String(n));
     const imageMode = String(config.imageMode || requestConfig.imageMode || "").trim();
     if (imageMode) formData.set("mode", imageMode);
@@ -907,6 +927,11 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     const imageField = files.length > 1 ? "image[]" : "image";
     files.forEach((file) => formData.append(imageField, file));
 
+    if (options?.task) {
+        await options.onTaskSubmitting?.();
+        await submitImageTask(options.task, "/images/edits", formData, options.signal);
+        return options.submitOnly ? [] : waitForImageTask(options.task, { signal: options.signal, onProgress: options.onTaskProgress });
+    }
     const requestId = `img_${nanoid()}`;
     const detachCancel = attachLocalCancel(requestConfig, requestId, options?.signal);
     const detachProgress = attachLocalProgress(requestConfig, requestId, options?.signal);
@@ -1009,11 +1034,15 @@ export async function requestImageFourView(
     }
 }
 
+export { createModel3DTaskId, waitForModel3DTask, toImageTo3DResult, toSceneTo3DResult, Model3DTaskError } from "./model3d-task";
+export type { Model3DEngine, Model3DTaskReference, Model3DTaskStatus, Model3DTask, Model3DTaskResult, Model3DTaskOptions, Model3DRequestOptions } from "./model3d-task";
+
 export type ImageTo3DParams = {
     mode: "synthetic" | "real";
     steps?: number;
     numGaussians?: number;
     seed?: number;
+    taskId?: string;
 };
 
 export type ImageTo3DResult = {
@@ -1025,53 +1054,23 @@ export type ImageTo3DResult = {
     mode: "synthetic" | "real";
 };
 
-type ImageTo3DApiResponse = {
-    model?: { url?: string; bytes?: number; filename?: string };
-    preview?: { url?: string };
-    seed?: number | null;
-    mode?: string;
-    error?: { message?: string };
-};
-
-export async function requestImageTo3D(config: AiConfig, file: File, params: ImageTo3DParams, options?: RequestOptions): Promise<ImageTo3DResult> {
+export async function requestImageTo3D(config: AiConfig, file: File, params: ImageTo3DParams, options?: RequestOptions & Model3DRequestOptions): Promise<ImageTo3DResult> {
     const baseConfig = resolveModelRequestConfig(config, config.imageModel || config.model);
     const requestConfig = { ...baseConfig, baseUrl: LOCAL_GATEWAY_BASE_URL, apiKey: "local", apiFormat: "openai" as const };
-    const root = localGatewayRoot(requestConfig.baseUrl);
-    if (!root) throw new Error(apiText("image3dLocalOnly"));
     const formData = new FormData();
     formData.set("image", file, file.name || "image.png");
     formData.set("mode", params.mode);
     formData.set("params", JSON.stringify({ steps: params.steps ?? 50, ...(params.numGaussians ? { numGaussians: params.numGaussians } : {}) }));
-    if (params.seed) formData.set("seed", String(params.seed));
-    const requestId = `img3d_${nanoid()}`;
-    const detachCancel = attachLocalCancel(requestConfig, requestId, options?.signal);
-    try {
-        const response = await axios.post<ImageTo3DApiResponse>(`${root}/v1/3d/generations`, formData, {
-            headers: { ...aiHeaders(requestConfig), ...(detachCancel ? { "X-Request-Id": requestId } : {}) },
-            signal: options?.signal,
-            timeout: IMAGE_REQUEST_TIMEOUT_MS,
-        });
-        const model = response.data?.model;
-        if (!model?.url) throw new Error(apiText("no3dReturned"));
-        return {
-            modelUrl: resolveGatewayAssetUrl(model.url) || model.url,
-            modelBytes: Number(model.bytes) || 0,
-            fileName: model.filename || "model.ply",
-            previewUrl: resolveGatewayAssetUrl(response.data?.preview?.url),
-            seed: typeof response.data?.seed === "number" ? response.data.seed : null,
-            mode: response.data?.mode === "real" ? "real" : "synthetic",
-        };
-    } catch (error) {
-        throw new Error(readAxiosError(error, apiText("requestFailed")));
-    } finally {
-        detachCancel?.();
-    }
+    if (params.seed !== undefined) formData.set("seed", String(params.seed));
+    const result = await submitModel3DTask(requestConfig, { id: params.taskId ?? createModel3DTaskId(), engine: "idol" }, formData, options);
+    return toImageTo3DResult(result);
 }
 
 export type SceneTo3DParams = {
     resolution?: number;
     decimation?: number;
     fov?: number;
+    taskId?: string;
 };
 
 export type SceneTo3DResult = {
@@ -1083,55 +1082,25 @@ export type SceneTo3DResult = {
     resolution: number;
 };
 
-type SceneTo3DApiResponse = {
-    model?: { url?: string; bytes?: number; filename?: string; format?: string };
-    preview?: { url?: string };
-    depth?: { url?: string };
-    resolution?: number;
-    error?: { message?: string };
-};
-
-export async function requestSceneTo3D(config: AiConfig, file: File, params: SceneTo3DParams = {}, options?: RequestOptions): Promise<SceneTo3DResult> {
+export async function requestSceneTo3D(config: AiConfig, file: File, params: SceneTo3DParams = {}, options?: RequestOptions & Model3DRequestOptions): Promise<SceneTo3DResult> {
     const baseConfig = resolveModelRequestConfig(config, config.imageModel || config.model);
     const requestConfig = { ...baseConfig, baseUrl: LOCAL_GATEWAY_BASE_URL, apiKey: "local", apiFormat: "openai" as const };
-    const root = localGatewayRoot(requestConfig.baseUrl);
-    if (!root) throw new Error(apiText("image3dLocalOnly"));
     const formData = new FormData();
     formData.set("image", file, file.name || "scene.png");
     formData.set("params", JSON.stringify({ mogeResolution: params.resolution ?? 6, mogeDecimation: params.decimation ?? 2, ...(params.fov !== undefined ? { mogeFov: params.fov } : {}) }));
-    const requestId = `scene3d_${nanoid()}`;
-    const detachCancel = attachLocalCancel(requestConfig, requestId, options?.signal);
-    try {
-        const response = await axios.post<SceneTo3DApiResponse>(`${root}/v1/3d/scenes`, formData, {
-            headers: { ...aiHeaders(requestConfig), ...(detachCancel ? { "X-Request-Id": requestId } : {}) },
-            signal: options?.signal,
-            timeout: IMAGE_REQUEST_TIMEOUT_MS,
-        });
-        const model = response.data?.model;
-        if (!model?.url) throw new Error(apiText("noSceneReturned"));
-        return {
-            modelUrl: resolveGatewayAssetUrl(model.url) || model.url,
-            modelBytes: Number(model.bytes) || 0,
-            fileName: model.filename || "scene.glb",
-            previewUrl: resolveGatewayAssetUrl(response.data?.preview?.url),
-            depthUrl: resolveGatewayAssetUrl(response.data?.depth?.url),
-            resolution: Number(response.data?.resolution) || params.resolution || 6,
-        };
-    } catch (error) {
-        throw new Error(readAxiosError(error, apiText("requestFailed")));
-    } finally {
-        detachCancel?.();
-    }
+    const result = await submitModel3DTask(requestConfig, { id: params.taskId ?? createModel3DTaskId(), engine: "moge" }, formData, options);
+    return toSceneTo3DResult(result);
 }
 
 export type PromptOptimizeResult = { prompt: string; mode: string; duration: number };
 
 export async function requestPromptOptimize(
     config: AiConfig,
-    params: { prompt: string; mode: PromptOptimizeMode; duration?: number; referenceNote?: string; language?: "zh" | "en"; images?: ReferenceImage[]; engine?: "local" | "cloud"; cloud?: { baseUrl?: string; apiKey?: string; model?: string; apiFormat?: string } },
-    options?: RequestOptions,
+    params: { prompt: string; mode: PromptOptimizeMode; duration?: number; referenceNote?: string; language?: "zh" | "en"; images?: ReferenceImage[]; engine?: "local" | "cloud"; cloud?: { baseUrl?: string; apiKey?: string; model?: string; apiFormat?: string }; taskId?: string },
+    options?: RequestOptions & PromptOptimizeRequestOptions,
 ): Promise<PromptOptimizeResult> {
-    const requestConfig = resolveModelRequestConfig(config, config.model || config.videoModel);
+    const baseConfig = resolveModelRequestConfig(config, config.model || config.videoModel);
+    const requestConfig = { ...baseConfig, baseUrl: LOCAL_GATEWAY_BASE_URL, apiKey: "local", apiFormat: "openai" as const };
     const root = localGatewayRoot(requestConfig.baseUrl);
     if (!root) throw new Error(apiText("promptOptimizeLocalOnly"));
     const formData = new FormData();
@@ -1148,6 +1117,7 @@ export async function requestPromptOptimize(
     const images = params.images || [];
     const files = await Promise.all(images.map(async (image) => dataUrlToFile({ ...image, dataUrl: await imageToDataUrl(image) })));
     files.forEach((file, index) => formData.append(index === 0 ? "image" : `image${index + 1}`, file));
+    if (params.taskId) return submitPromptOptimizeTask(requestConfig, { id: params.taskId }, formData, options);
     try {
         const response = await axios.post<PromptOptimizeResult>(`${root}/v1/prompts/optimize`, formData, {
             headers: aiHeaders(requestConfig),

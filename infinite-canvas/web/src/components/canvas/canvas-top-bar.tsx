@@ -31,7 +31,6 @@ export function CanvasTopBar({
     onUndo,
     onRedo,
     agentOpen,
-    compactAgentStatus,
     onToggleAgent,
     onOpenGuide,
 }: {
@@ -54,7 +53,6 @@ export function CanvasTopBar({
     onUndo: () => void;
     onRedo: () => void;
     agentOpen: boolean;
-    compactAgentStatus: { connected: boolean; enabled: boolean; activity: string };
     onToggleAgent: () => void;
     onOpenGuide: () => void;
 }) {
@@ -139,7 +137,6 @@ export function CanvasTopBar({
                             </button>
                         )}
                     </div>
-                    {!LOCAL_ONLY ? <CompactAgentStatus status={compactAgentStatus} onClick={onToggleAgent} /> : null}
                 </div>
 
                 <div className="pointer-events-auto flex items-center gap-1.5">
@@ -154,8 +151,8 @@ export function CanvasTopBar({
                         <Compass className="size-3.5" />
                         <span className="hidden xl:inline">{t("onboarding.button")}</span>
                     </button>
-                    {LOCAL_ONLY ? <CanvasSystemStatus /> : null}
-                    <UserStatusActions variant="canvas" onOpenShortcuts={() => setShortcutsOpen(true)} onOpenPlugins={onOpenPlugins} />
+                    <CanvasSystemStatus />
+                    <UserStatusActions variant="canvas" showDonation={false} onOpenShortcuts={() => setShortcutsOpen(true)} onOpenPlugins={onOpenPlugins} />
                     {!LOCAL_ONLY ? (
                         <>
                             <span className="h-6 w-px" style={{ background: theme.toolbar.border }} />
@@ -164,6 +161,7 @@ export function CanvasTopBar({
                                 className="!h-10 !rounded-xl !px-3 !font-medium"
                                 style={{ background: agentOpen ? theme.toolbar.activeBg : theme.toolbar.panel, color: theme.node.text, boxShadow: "0 10px 30px rgba(28,25,23,.10)" }}
                                 icon={<Bot className="size-4" />}
+                                data-canvas-agent-keep-open
                                 onClick={onToggleAgent}
                             >
                                 Agent
@@ -201,20 +199,6 @@ function MenuLabel({ text, shortcut }: { text: string; shortcut: string }) {
             <span>{text}</span>
             <span className="text-xs opacity-45">{shortcut}</span>
         </span>
-    );
-}
-
-function CompactAgentStatus({ status, onClick }: { status: { connected: boolean; enabled: boolean; activity: string }; onClick: () => void }) {
-    const colorTheme = useThemeStore((state) => state.theme);
-    const theme = canvasThemes[colorTheme];
-    const { t } = useTranslation();
-    const label = status.connected ? t("canvas.agentConnected") : status.enabled ? t("canvas.agentConnecting", { activity: status.activity || t("canvas.connecting") }) : t("canvas.agentDisconnected");
-    const dotColor = status.connected ? "#22c55e" : status.enabled ? "#f59e0b" : theme.node.muted;
-    return (
-        <button type="button" className="flex h-8 items-center gap-1.5 text-xs transition hover:opacity-75" style={{ color: status.connected ? "#16a34a" : status.enabled ? "#d97706" : theme.node.muted }} onClick={onClick} title={t("canvas.openAgent")}>
-            <span className="size-2 rounded-full" style={{ background: dotColor }} />
-            <span className="max-w-[140px] truncate">{label}</span>
-        </button>
     );
 }
 

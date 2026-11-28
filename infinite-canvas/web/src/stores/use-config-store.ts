@@ -154,7 +154,7 @@ export type WebdavSyncConfig = {
     directory: string;
     lastSyncedAt: string;
 };
-export type ConfigTabKey = "channels" | "local-proxy" | "preferences" | "cloud-api" | "prompt-sources" | "webdav" | "local-storage" | "resources";
+export type ConfigTabKey = "channels" | "local-proxy" | "local-llm" | "preferences" | "cloud-api" | "prompt-sources" | "webdav" | "local-storage" | "resources";
 
 export type ChannelCredentialsImportResult = {
     status: "created" | "updated" | "missing-base-url" | "invalid-base-url";

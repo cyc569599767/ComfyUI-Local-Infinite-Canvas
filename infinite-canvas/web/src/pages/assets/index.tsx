@@ -12,6 +12,8 @@ import { getImageBlob, getImagePreviewRevision, subscribeImagePreviews, uploadIm
 import { cn } from "@/lib/utils";
 import { assetCoverUrl, useAssetStore, type Asset, type AssetKind, type AudioAsset, type ImageAsset } from "@/stores/use-asset-store";
 import { exportAssets, readAssetPackage } from "./asset-transfer";
+import { MediaDeleteDialog } from "@/components/media-delete-dialog";
+import type { MediaDeleteTarget } from "@/services/media-deletion";
 
 type AssetFormValues = {
     kind: AssetKind;
@@ -52,7 +54,6 @@ export default function AssetsPage({ embedded = false }: { embedded?: boolean } 
     const [isAssetOpen, setIsAssetOpen] = useState(false);
     const [previewAsset, setPreviewAsset] = useState<Asset | null>(null);
     const [deletingAsset, setDeletingAsset] = useState<Asset | null>(null);
-    const [deleteBusy, setDeleteBusy] = useState(false);
     const [formKind, setFormKind] = useState<AssetKind>("text");
     const [imageDraft, setImageDraft] = useState<ImageDraft>(null);
     const [audioDraft, setAudioDraft] = useState<AudioDraft>(null);
@@ -210,34 +211,28 @@ export default function AssetsPage({ embedded = false }: { embedded?: boolean } 
         }
     };
 
+    const deleteTargets: MediaDeleteTarget[] | null = deletingAsset ? deletingAsset.kind === "text" ? [] : [{ kind: deletingAsset.kind, storageKey: deletingAsset.data.storageKey, url: deletingAsset.kind === "image" ? deletingAsset.data.dataUrl : deletingAsset.data.url, label: deletingAsset.title }] : null;
     const confirmDelete = async () => {
-        if (!deletingAsset || deleteBusy) return;
+        if (!deletingAsset) return;
         const asset = deletingAsset;
-        setDeleteBusy(true);
-        try {
-            await removeAsset(asset.id);
-            message.success(t("assets.deleted"));
-            setDeletingAsset(null);
-        } catch (error) {
-            message.error(error instanceof Error ? error.message : t("assets.deleteFailed"));
-        } finally {
-            setDeleteBusy(false);
-        }
+        await removeAsset(asset.id);
+        if (previewAsset?.id === asset.id) setPreviewAsset(null);
+        message.success(t("assets.deleted"));
+        setDeletingAsset(null);
     };
 
     return (
         <div className="flex h-full flex-col overflow-hidden bg-background text-stone-900 dark:text-stone-100">
-            <main className={cn("min-h-0 flex-1 overflow-y-auto px-6", embedded ? "py-8" : "bg-[radial-gradient(#e5e7eb_1px,transparent_1px)] py-8 [background-size:16px_16px] dark:bg-[radial-gradient(rgba(245,245,244,.14)_1px,transparent_1px)]")}>
-                <div className="pb-8">
-                    <div className="mx-auto max-w-5xl text-center">
-                        <h1 className={cn("font-semibold tracking-tight text-stone-950 dark:text-stone-100", embedded ? "text-2xl" : "text-4xl")}>{t(embedded ? "home.sections.assets" : "assets.title")}</h1>
-                        <p className="mt-3 text-sm text-stone-500 dark:text-stone-400">{t("assets.description")}</p>
-                    </div>
+            <div className="app-page-content app-fixed-header" data-fixed-title>
+                <div className="app-page-header"><h1 className="app-page-title">{t(embedded ? "home.sections.assets" : "assets.title")}</h1></div>
+            </div>
+            <main className="min-h-0 flex-1 overflow-y-auto app-page" data-scroll-body>
+                <div className="app-page-content pt-0 pb-3">
 
-                    <div className="mx-auto mt-8 w-full max-w-2xl">
+                    <div className="mt-3 w-full max-w-2xl">
                         <Input.Search
                             className="w-full"
-                            size="large"
+                            size="middle"
                             allowClear
                             prefix={<Search className="size-4 text-stone-400" />}
                             value={keyword}
@@ -253,11 +248,11 @@ export default function AssetsPage({ embedded = false }: { embedded?: boolean } 
                         />
                     </div>
 
-                    <div className="mx-auto mt-6 grid max-w-6xl gap-3 text-left">
-                        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                            <div className="grid gap-2 sm:grid-cols-[56px_minmax(0,1fr)] sm:items-center">
+                    <div className="mt-3 grid gap-2 text-left">
+                        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                            <div className="grid gap-1.5 sm:grid-cols-[56px_minmax(0,1fr)] sm:items-center">
                                 <div className="text-xs font-medium text-stone-500 dark:text-stone-400">{t("assets.type")}</div>
-                                <div className="flex flex-wrap gap-2">
+                                <div className="flex flex-wrap gap-1.5">
                                     {kindOptions.map((option) => (
                                         <Tag.CheckableTag
                                             key={option}
@@ -273,7 +268,7 @@ export default function AssetsPage({ embedded = false }: { embedded?: boolean } 
                                     ))}
                                 </div>
                             </div>
-                            <div className="flex flex-wrap gap-4">
+                            <div className="flex flex-wrap gap-3">
                                 <button
                                     type="button"
                                     className="cursor-pointer text-sm font-medium text-stone-700 underline-offset-4 hover:underline focus-visible:outline-none focus-visible:underline dark:text-stone-300"
@@ -288,11 +283,7 @@ export default function AssetsPage({ embedded = false }: { embedded?: boolean } 
                                 >
                                     {t("assets.import")}
                                 </button>
-                                <button
-                                    type="button"
-                                    className="cursor-pointer text-sm font-medium text-stone-700 underline-offset-4 hover:underline focus-visible:outline-none focus-visible:underline dark:text-stone-300"
-                                    onClick={openCreate}
-                                >
+                                <button type="button" className="cursor-pointer text-sm font-medium text-stone-700 underline-offset-4 hover:underline focus-visible:outline-none focus-visible:underline dark:text-stone-300" onClick={openCreate}>
                                     {t("assets.add")}
                                 </button>
                             </div>
@@ -300,14 +291,14 @@ export default function AssetsPage({ embedded = false }: { embedded?: boolean } 
                     </div>
                 </div>
 
-                <div className="mx-auto flex max-w-7xl flex-col gap-5">
-                    <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                <div className="app-page-content flex flex-col gap-3 pt-0">
+                    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                         {visibleAssets.map((asset) => (
                             <AssetCard key={asset.id} asset={asset} onOpen={() => setPreviewAsset(asset)} onEdit={() => openEdit(asset)} onCopy={copyAssetText} onDownload={downloadAsset} onDelete={() => setDeletingAsset(asset)} />
                         ))}
                     </div>
 
-                    {!visibleAssets.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t("assets.empty")} className="py-20" /> : null}
+                    {!visibleAssets.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t("assets.empty")} className="py-12" /> : null}
 
                     <div className="flex justify-center">
                         <Pagination
@@ -326,13 +317,10 @@ export default function AssetsPage({ embedded = false }: { embedded?: boolean } 
             </main>
 
             <Modal title={editingAsset ? t("assets.edit") : t("assets.add")} open={isAssetOpen} width={980} onCancel={() => setIsAssetOpen(false)} onOk={() => void saveAsset()} okText={t("common.save")} cancelText={t("common.cancel")} destroyOnHidden>
-                <div className="grid gap-6 pt-1 lg:grid-cols-[minmax(0,1fr)_320px]">
+                <div className="grid gap-4 pt-1 lg:grid-cols-[minmax(0,1fr)_280px]">
                     <Form form={form} layout="vertical" requiredMark={false} initialValues={{ kind: "text", tags: [] }}>
                         <Form.Item name="kind" label={t("assets.type")}>
-                            <Select
-                                options={creatableKinds.map((kind) => ({ label: t(`assets.kinds.${kind}`), value: kind }))}
-                                onChange={(value) => setFormKind(value)}
-                            />
+                            <Select options={creatableKinds.map((kind) => ({ label: t(`assets.kinds.${kind}`), value: kind }))} onChange={(value) => setFormKind(value)} />
                         </Form.Item>
                         <Form.Item name="title" label={t("assets.fields.title")} rules={[{ required: true, message: t("assets.fields.titleRequired") }]}>
                             <Input size="large" placeholder={t("assets.fields.titlePlaceholder")} />
@@ -467,21 +455,7 @@ export default function AssetsPage({ embedded = false }: { embedded?: boolean } 
 
             <input ref={assetInputRef} type="file" accept="application/zip,.zip" className="hidden" onChange={(event) => void importAssetZip(event.target.files?.[0])} />
 
-            <Modal
-                title={t("assets.deleteTitle")}
-                open={Boolean(deletingAsset)}
-                onCancel={() => {
-                    if (!deleteBusy) setDeletingAsset(null);
-                }}
-                onOk={() => void confirmDelete()}
-                confirmLoading={deleteBusy}
-                okText={t("common.delete")}
-                okButtonProps={{ danger: true }}
-                cancelButtonProps={{ disabled: deleteBusy }}
-                cancelText={t("common.cancel")}
-            >
-                {t("assets.deleteConfirm", { name: deletingAsset?.title })}
-            </Modal>
+            <MediaDeleteDialog targets={deleteTargets} onCancel={() => setDeletingAsset(null)} onDeleted={confirmDelete} />
         </div>
     );
 }
@@ -514,7 +488,9 @@ function AssetCard({ asset, onOpen, onEdit, onCopy, onDownload, onDelete }: { as
                     ) : asset.kind === "audio" ? (
                         <AudioCover asset={asset} />
                     ) : (
-                        <div className="flex aspect-[4/3] items-center justify-center bg-stone-100 p-5 text-center text-sm leading-6 text-stone-600 dark:bg-stone-900 dark:text-stone-300">{asset.kind === "text" ? asset.data.content : t("assets.noCover")}</div>
+                        <div className="flex aspect-[4/3] items-center justify-center bg-stone-100 p-5 text-center text-sm leading-6 text-stone-600 dark:bg-stone-900 dark:text-stone-300">
+                            {asset.kind === "text" ? asset.data.content : t("assets.noCover")}
+                        </div>
                     )}
                 </div>
             }
@@ -617,6 +593,8 @@ function AssetDrawer({ asset, onClose, onCopy, onDownload }: { asset: Asset | nu
     const { t } = useTranslation();
     useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const cover = asset ? asset.coverUrl || (asset.kind === "image" ? asset.data.dataUrl : "") : "";
+    const prompt = asset ? assetPrompt(asset) : "";
+    const model = asset && typeof asset.metadata?.model === "string" ? asset.metadata.model : "";
     return (
         <Drawer title={t("assets.details")} open={Boolean(asset)} size="large" onClose={onClose}>
             {asset ? (
@@ -624,7 +602,9 @@ function AssetDrawer({ asset, onClose, onCopy, onDownload }: { asset: Asset | nu
                     {cover ? (
                         <Image src={assetCoverUrl(asset)} preview={{ src: cover }} alt={asset.title} className="rounded-lg" />
                     ) : asset.kind === "audio" ? null : (
-                        <div className="rounded-lg border border-stone-200 bg-stone-50 p-5 text-sm leading-6 text-stone-600 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-300">{asset.kind === "text" ? asset.data.content : t("assets.noCover")}</div>
+                        <div className="rounded-lg border border-stone-200 bg-stone-50 p-5 text-sm leading-6 text-stone-600 dark:border-stone-800 dark:bg-stone-900 dark:text-stone-300">
+                            {asset.kind === "text" ? asset.data.content : t("assets.noCover")}
+                        </div>
                     )}
                     <div>
                         <Typography.Title level={4} className="!mb-2">
@@ -648,9 +628,7 @@ function AssetDrawer({ asset, onClose, onCopy, onDownload }: { asset: Asset | nu
                         ) : asset.kind === "audio" ? (
                             <div className="mt-2 space-y-1">
                                 <audio src={asset.data.url} controls className="w-full" />
-                                <Typography.Text className="block">
-                                    {[asset.data.durationMs ? formatDuration(asset.data.durationMs) : "", formatBytes(asset.data.bytes), asset.data.mimeType].filter(Boolean).join(" · ")}
-                                </Typography.Text>
+                                <Typography.Text className="block">{[asset.data.durationMs ? formatDuration(asset.data.durationMs) : "", formatBytes(asset.data.bytes), asset.data.mimeType].filter(Boolean).join(" · ")}</Typography.Text>
                             </div>
                         ) : (
                             <Typography.Text className="mt-2 block">
@@ -658,6 +636,26 @@ function AssetDrawer({ asset, onClose, onCopy, onDownload }: { asset: Asset | nu
                             </Typography.Text>
                         )}
                     </div>
+                    {prompt || model ? (
+                        <div className="space-y-3 rounded-lg border border-stone-200 p-4 dark:border-stone-800">
+                            {prompt ? (
+                                <div>
+                                    <Typography.Text type="secondary" className="block text-xs">
+                                        {t("assets.generationPrompt")}
+                                    </Typography.Text>
+                                    <Typography.Paragraph className="mt-1 whitespace-pre-wrap !mb-0">{prompt}</Typography.Paragraph>
+                                </div>
+                            ) : null}
+                            {model ? (
+                                <div>
+                                    <Typography.Text type="secondary" className="block text-xs">
+                                        {t("assets.generationModel")}
+                                    </Typography.Text>
+                                    <Typography.Text className="mt-1 block">{model}</Typography.Text>
+                                </div>
+                            ) : null}
+                        </div>
+                    ) : null}
                     {asset.note ? (
                         <div>
                             <Typography.Text type="secondary">{t("assets.fields.note")}</Typography.Text>
@@ -713,6 +711,12 @@ function assetSummary(asset: Asset) {
     return `${asset.data.width}x${asset.data.height} · ${formatBytes(asset.data.bytes)} · ${asset.data.mimeType}`;
 }
 
+function assetPrompt(asset: Asset) {
+    return typeof asset.metadata?.prompt === "string" ? asset.metadata.prompt.trim() : "";
+}
+
 function assetSearchText(asset: Asset) {
-    return [asset.title, asset.source || "", asset.note || "", (asset.tags || []).join(" "), asset.kind === "text" ? asset.data.content : asset.data.mimeType].join(" ").toLowerCase();
+    return [asset.title, asset.source || "", asset.note || "", assetPrompt(asset), typeof asset.metadata?.model === "string" ? asset.metadata.model : "", (asset.tags || []).join(" "), asset.kind === "text" ? asset.data.content : asset.data.mimeType]
+        .join(" ")
+        .toLowerCase();
 }

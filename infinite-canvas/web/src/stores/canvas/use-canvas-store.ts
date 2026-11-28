@@ -6,6 +6,9 @@ import i18n from "@/i18n";
 import { localForageStorage } from "@/lib/localforage-storage";
 import type { CanvasBackgroundMode } from "@/lib/canvas-theme";
 import type { CanvasAssistantSession, CanvasConnection, CanvasNodeData, ViewportTransform } from "@/types/canvas";
+import { canvasNodeAssets } from "@/lib/canvas/canvas-assets";
+import { creationOutputName } from "@/lib/agent/creation-output-names";
+import { useAssetStore } from "@/stores/use-asset-store";
 
 export type CanvasProject = {
     id: string;
@@ -44,6 +47,21 @@ const CANVAS_STORE_KEY = "infinite-canvas:canvas_store";
 type PersistedCanvasState = Pick<CanvasStore, "projects" | "deletedProjects">;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 let queuedPersistState: PersistedCanvasState | null = null;
+let pendingPersistValue: StorageValue<CanvasStore> | null = null;
+let persistChain: Promise<unknown> = Promise.resolve();
+
+// 任务提交前必须等待节点与任务 ID 真正落盘，不能依赖 400ms 防抖。
+export async function flushCanvasStore() {
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = null;
+    const value = pendingPersistValue;
+    pendingPersistValue = null;
+    if (value) {
+        const serialized = JSON.stringify(value);
+        persistChain = persistChain.catch(() => undefined).then(() => localForageStorage.setItem(CANVAS_STORE_KEY, serialized));
+    }
+    await persistChain;
+}
 
 const canvasStorage: PersistStorage<CanvasStore> = {
     getItem: async (name) => {
@@ -57,10 +75,10 @@ const canvasStorage: PersistStorage<CanvasStore> = {
         const nextState = value.state as PersistedCanvasState;
         if (queuedPersistState && queuedPersistState.projects === nextState.projects && queuedPersistState.deletedProjects === nextState.deletedProjects) return;
         queuedPersistState = nextState;
+        pendingPersistValue = value;
         if (saveTimer) clearTimeout(saveTimer);
         saveTimer = setTimeout(() => {
-            saveTimer = null;
-            void localForageStorage.setItem(name, JSON.stringify(value));
+            void flushCanvasStore().catch(() => undefined);
         }, 400);
     },
     removeItem: (name) => localForageStorage.removeItem(name),
@@ -138,9 +156,33 @@ export const useCanvasStore = create<CanvasStore>()(
                     projects: state.projects,
                     deletedProjects: state.deletedProjects,
                 }) as StorageValue<CanvasStore>["state"],
-            onRehydrateStorage: () => () => {
-                useCanvasStore.setState({ hydrated: true });
+            onRehydrateStorage: () => (_state, error) => {
+                if (!error) useCanvasStore.setState({ hydrated: true });
             },
         },
     ),
 );
+
+// 在统一落盘入口同步，而不是逐个生成回调或 React 渲染中写资产。
+// 因此重试、后台恢复、自由工作流、Agent/短剧批量以及重新打开项目都走同一去重逻辑。
+let syncedNodes = new Map<string, CanvasNodeData[]>();
+function syncCanvasAssets() {
+    const canvas = useCanvasStore.getState();
+    const assets = useAssetStore.getState();
+    if (!canvas.hydrated || !assets.hydrated) return;
+    const next = new Map<string, CanvasNodeData[]>();
+    const outputs = canvas.projects.flatMap(project => {
+        next.set(project.id, project.nodes);
+        if (syncedNodes.get(project.id) === project.nodes) return [];
+        return project.nodes.flatMap(node => canvasNodeAssets(project, node, { title: creationOutputName(node, project.nodes) }));
+    });
+    syncedNodes = next;
+    if (outputs.length) assets.saveCanvasAssets(outputs, { automatic: true });
+}
+useCanvasStore.subscribe(syncCanvasAssets);
+useAssetStore.subscribe((state, previous) => {
+    if (state.hydrated && !previous.hydrated) {
+        syncedNodes.clear();
+        syncCanvasAssets();
+    }
+});

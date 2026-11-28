@@ -21,6 +21,29 @@ const rows = read("registry.json").workflows;
 const entries = CREATION_WORKFLOWS.map((descriptor) => ({ ...rows.find((row) => row.id === descriptor.id), workflow: read(descriptor.file) }));
 const get = (id) => entries.find((entry) => entry.id === id);
 const digest = (value) => crypto.createHash("sha256").update(value).digest("hex");
+// 固定历史基线范围，而非把用户后续导入的条目一并当作内置内容。
+// 不能按 importedAt/source 排除：部分历史条目也来自导入，且被篡改的内置条目不能借此逃过校验。
+const legacyWorkflowIds = [
+  "image-z-image-turbo", "video-h3-ref2va", "video-h3-t2v", "video-h3-frames",
+  "video-h3-ref2va-novdn", "video-h3-t2v-novdn", "video-h3-frames-novdn",
+  "video-esrgan_2x", "video-seedvr2-upscale", "video-relayvsr-upscale", "video-dlss5-upscale",
+  "image-krea2-aesthetics", "image-seedvr2-upscale", "image-esrgan-upscale", "image-qwen21",
+  "image-moss-sft-8step", "image-moss-sft-50step", "image-qwen21-angle", "image-krea2-four-view",
+  "video-h3-character-swap", "image-moss-sft-int8-8step", "image-moss-sft-int8-50step",
+  "image-krea2-turbo", "video-h3-fast", "image-idol-3d", "image-moge-scene",
+  "video-h3_referenceimage_songvideo_fulllength_api", "video-h3_referenceimage_songvideo_fulllength_api-2",
+  "audio-voice-design", "audio-voice-clone", "audio-music", "image-audio_minimax_music_3",
+  "image-image_minimax_h3_t2i", "image-image_qwen_image_2_1_image_edit_api", "image-image_qwen_image_2_1_t2i_api",
+  "image-image_qwen_image_edit_2511_i2i", "image-krea2_hyperreal_2608",
+  "video-minimax_h3_easy_hybrid_r2v_sigma_latent_upscale", "video-minimax_h3_easy_r2v",
+  "video-minimax_h3_ref2v-gguf-8b-heretic-op", "audio-qwen3-tts_voice_clone_reference",
+  "audio-qwen3_tts_voice_design", "audio-qwen3_tts_voice_design_gguf",
+  "image-qwen_image_2_1_image_edit-q8_0_gguf", "image-qwen_image_2_1_t2i-q8_0_gguf",
+  "video-pika_api", "image-cfg-e2e", "video-hyperflow-ref2va-6p2", "image-h3image", "image-ph3image",
+  "video-h3-viggle-swap", "image-scene3d-pano", "image-scene3d-seam", "image-scene-3d",
+  "image-moss-sft-12step", "image-moss-sft-int8-12step", "image-moss-image",
+];
+const legacyWorkflowIdSet = new Set(legacyWorkflowIds);
 const fingerprints = [
   "5cc56cfa406aed925f30f43ee94e72613a8fe18a50ac5eec1519c75486d12cb1",
   "ad57206110588c732f44dd83fe87c1b1253ea15bb4cf46f81f085daa078d2dd1",
@@ -57,14 +80,19 @@ for (const [index, entry] of entries.entries()) {
   });
 }
 
-test("既有注册项和工作流内容保持原样", () => {
-  // 摘要覆盖除创作专用外的全部注册项；v0.25.3 选择性合并新增了
-  // video-hyperflow-ref2va-6p2 / image-h3image / image-ph3image / video-h3-viggle-swap 四条，
-  // 其余历史条目必须继续与基线逐字节一致。
-  // 2026-11-21：为 video-h3-character-swap / video-h3-viggle-swap 增加 strictMedia 标记
-  // （超限拒绝而非静默截断），注册表摘要据此更新；工作流 JSON 未改动，第二个摘要不变。
-  const legacy = rows.filter((entry) => !entry.id.startsWith("creation-"));
-  assert.equal(digest(JSON.stringify(legacy)), "2a7677025d5a2a97f9bfa0a324fc8f4c0414b6623a6a96cf52019206982c1c91");
+function assertLegacyRegistry(registryRows) {
+  const legacy = registryRows.filter((entry) => legacyWorkflowIdSet.has(entry.id));
+  // 列表相等同时保护条目完整性、顺序和唯一性，不能用新增记录顶替丢失条目。
+  assert.deepEqual(legacy.map((entry) => entry.id), legacyWorkflowIds);
+  // Hyperflow 单独启用 strictModelNames，固定 ref2va Flash INT8；其他历史条目仍受同一基线保护。
+  assert.equal(digest(JSON.stringify(legacy)), "e498a94722e1b08ea7c937a06a17d7afa724952fe06476e58bffffec74d7304e");
+  return legacy;
+}
+
+test("既有内置注册项和工作流内容保持原样，允许额外导入", () => {
+  // v0.25.3 合并及 strictMedia 标记已纳入原基线；保持两个原始摘要不变。
+  // 2026-11-25：基线限定为历史 57 个 ID，用户导入不应导致内置内容校验误报。
+  const legacy = assertLegacyRegistry(rows);
   const files = [...new Set(legacy.flatMap((entry) => [entry.file, ...Object.values(entry.variants || {}).map((variant) => variant.file)]).filter(Boolean))].sort();
   // 规范化换行，避免 Windows Git autocrlf 造成无意义差异。
   const canonical = files.map((file) => [file, digest(JSON.stringify(read(file)))]);
@@ -74,6 +102,19 @@ test("既有注册项和工作流内容保持原样", () => {
   // 注册表本身未动，第一个摘要不变。
   assert.equal(digest(JSON.stringify(canonical)), "18b20d0be5bd43112210ff47d4f1344ad9e0e17eb5200cc7a502a87e3148627c");
   for (const file of files) assert.equal(fs.existsSync(path.join(dir, file)), true);
+});
+
+test("历史基线允许新增导入，但删除、重复或伪装为导入的内置修改仍失败", () => {
+  const legacy = assertLegacyRegistry(rows);
+  const imported = { id: "user-extra-fixture", file: "user-extra.json", importedAt: "fixture", source: { kind: "json" } };
+  assert.doesNotThrow(() => assertLegacyRegistry([...legacy, imported]));
+  assert.throws(() => assertLegacyRegistry([...legacy.slice(1), imported]), { code: "ERR_ASSERTION" });
+  assert.throws(() => assertLegacyRegistry([...legacy, legacy[0]]), { code: "ERR_ASSERTION" });
+  const changed = structuredClone(legacy);
+  changed[0].label = "unexpected modification";
+  changed[0].importedAt = "fixture";
+  changed[0].source = { kind: "path" };
+  assert.throws(() => assertLegacyRegistry(changed), { code: "ERR_ASSERTION" });
 });
 
 test("Krea2 保留写实 LoRA、8步采样并绑定尺寸和种子", () => {

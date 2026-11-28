@@ -45,7 +45,7 @@ test('admin and generated files work below hidden ancestor directories', async (
     const originalGet = gateway.tasks.get;
     const originalContentPath = gateway.tasks.contentPath;
     try {
-      gateway.tasks.get = id => id === 'fixture-video' ? { id } : null;
+      gateway.tasks.get = id => id === 'fixture-video' ? { id, object: 'video' } : null;
       gateway.tasks.contentPath = () => path.join(outputs, 'fixture.txt');
       const video = await fetch(`${base}/v1/videos/fixture-video/content`);
       assert.equal(video.status, 200);

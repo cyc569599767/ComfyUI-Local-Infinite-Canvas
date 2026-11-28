@@ -3,11 +3,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { app, BrowserWindow, WebContentsView, ipcMain, session, dialog, shell } = require('electron');
+const { app, BrowserWindow, WebContentsView, ipcMain, session, dialog, shell, crashReporter } = require('electron');
 const { getRuntimeInfo, isTrustedSender } = require('./runtime.cjs');
 const { ServiceManager, request } = require('./services.cjs');
 const { createApplication } = require('./application.cjs');
-const { isAllowedNavigation, isExternalLink, resolveGatewayAssetUrl, sessionResponse, installComfyMediaHeaderPolicy } = require('./content-policy.cjs');
+const { isAllowedNavigation, isExternalLink, resolveGatewayAssetUrl, sessionResponse, installComfyMediaHeaderPolicy, rendererRecoveryUrl, rendererFailureDiagnostic } = require('./content-policy.cjs');
 
 const rendererPath = path.join(__dirname, '../renderer/index.html');
 const rendererUrl = pathToFileURL(rendererPath).href;
@@ -33,9 +33,12 @@ let mainWindow = null;
 let contentView = null;
 let contentSession = null;
 let activePage = 'dashboard';
+let theme = 'dark';
+let themeFile = null;
 let quitting = false;
 let allowQuit = false;
 let navigationId = 0;
+let lastRendererFailure = null;
 // Populated only by the isolated packaged smoke, never during normal startup.
 let distributionModelCatalog = null;
 const popups = new Set();
@@ -43,14 +46,75 @@ const pageViews = new Map();
 const trustedContents = new Set();
 
 function currentOrigins() {
-  // Test-only URL normalizer is available only on the privileged dashboard
-  // document; renderer content pages have no preload bridge.
+  // Theme-only preload bridge is restricted to trusted embedded service pages.
   return new Set(Object.values(manager.state.services || {}).map((service) => service.url));
+}
+
+function readPersistedTheme(file) {
+  try {
+    const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return value === 'light' || value === 'dark' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistTheme() {
+  if (!themeFile) return;
+  const temporary = `${themeFile}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(themeFile), { recursive: true });
+    fs.writeFileSync(temporary, `${JSON.stringify(theme)}\n`, { mode: 0o600 });
+    fs.renameSync(temporary, themeFile);
+  } catch {
+    try { fs.rmSync(temporary, { force: true }); } catch { /* best effort */ }
+  }
+}
+
+function publishTheme() {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('app:theme', theme);
+  // 只同步用户指定的两个嵌入页面。ComfyUI 的外观由它自己的配置管理。
+  for (const [page, view] of pageViews) {
+    if (page === 'comfy' || view.webContents.isDestroyed()) continue;
+    try { view.webContents.send('app:theme', theme); } catch { /* page may be closing */ }
+    applyThemeToContent(view);
+  }
+}
+
+function setTheme(nextTheme) {
+  if (nextTheme !== 'light' && nextTheme !== 'dark') throw new Error('主题必须是 light 或 dark');
+  if (theme === nextTheme) {
+    publishTheme();
+    return theme;
+  }
+  theme = nextTheme;
+  persistTheme();
+  publishTheme();
+  return theme;
+}
+
+function themeScript(nextTheme) {
+  // 只发布统一主题状态，不覆盖嵌入服务页面自己的配色变量。
+  // 无界工作台和网关管理页分别消费 data-* 属性；ComfyUI 保留其自身主题配置。
+  return `(function () {
+    const theme = ${JSON.stringify(nextTheme)};
+    const root = document.documentElement;
+    root.dataset.infiniteCanvasTheme = theme;
+    root.dataset.theme = theme;
+    root.style.colorScheme = theme;
+    root.classList.toggle('dark', theme === 'dark');
+    window.dispatchEvent(new CustomEvent('infinite-canvas-theme-change', { detail: theme }));
+  })();`;
+}
+
+function applyThemeToContent(view) {
+  if (!view || view.webContents.isDestroyed() || !view.webContents.getURL()) return;
+  void view.webContents.executeJavaScript(themeScript(theme), true).catch(() => {});
 }
 
 function publish() {
   if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('app:state', { ...manager.snapshot(), activePage });
+    mainWindow.webContents.send('app:state', { ...manager.snapshot(), activePage, rendererFailure: lastRendererFailure });
   }
 }
 manager.on('change', publish);
@@ -84,7 +148,8 @@ function secureContents(contents) {
     return { action: 'allow', overrideBrowserWindowOptions: {
       width: 1100, height: 800, autoHideMenuBar: true,
       webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true,
-        webSecurity: true, webviewTag: false, partition: contentSessionName, preload: undefined },
+        webSecurity: true, webviewTag: false, partition: contentSessionName,
+        preload: path.join(__dirname, '../preload/content-theme.cjs') },
     } };
   });
   contents.on('did-create-window', (window) => {
@@ -99,10 +164,15 @@ async function configureContentSession() {
   installComfyMediaHeaderPolicy(contentSession, () => manager.state.services?.comfy?.url);
   const canvasClipboard = (contents) => Boolean(contents && trustedContents.has(contents.id)
     && isAllowedNavigation(contents.getURL(), new Set([manager.state.services?.canvas.url])));
-  contentSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) =>
-    ['clipboard-read', 'clipboard-sanitized-write'].includes(permission) && canvasClipboard(contents)
-      && details?.isMainFrame === true && isAllowedNavigation(requestingOrigin, new Set([manager.state.services?.canvas.url])));
+  contentSession.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
+    if (permission === 'fullscreen') return canvasClipboard(contents) && details?.isMainFrame === true
+      && isAllowedNavigation(requestingOrigin, new Set([manager.state.services?.canvas.url]));
+    return ['clipboard-read', 'clipboard-sanitized-write'].includes(permission) && canvasClipboard(contents)
+      && details?.isMainFrame === true && isAllowedNavigation(requestingOrigin, new Set([manager.state.services?.canvas.url]));
+  });
   contentSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    if (permission === 'fullscreen') return callback(canvasClipboard(contents) && details?.isMainFrame === true
+      && isAllowedNavigation(details.requestingUrl, new Set([manager.state.services?.canvas.url])));
     if (!canvasClipboard(contents) || details?.isMainFrame !== true
       || !isAllowedNavigation(details.requestingUrl, new Set([manager.state.services?.canvas.url]))) return callback(false);
     if (permission === 'clipboard-sanitized-write') return callback(true);
@@ -134,7 +204,8 @@ async function configureContentSession() {
 function layoutContent() {
   if (!contentView || !mainWindow) return;
   const [width, height] = mainWindow.getContentSize();
-  contentView.setBounds({ x: 0, y: toolbarHeight, width, height: Math.max(0, height - toolbarHeight) });
+  const top = contentView.htmlFullscreen ? 0 : toolbarHeight;
+  contentView.setBounds({ x: 0, y: top, width, height: Math.max(0, height - top) });
 }
 
 async function showPage(target) {
@@ -155,17 +226,59 @@ async function showPage(target) {
     contentView = new WebContentsView({ webPreferences: {
       partition: contentSessionName, contextIsolation: true, nodeIntegration: false,
       sandbox: true, webSecurity: true, webviewTag: false, backgroundThrottling: false,
+      // ComfyUI owns its own appearance and does not receive the desktop theme bridge.
+      preload: target === 'comfy' ? undefined : path.join(__dirname, '../preload/content-theme.cjs'),
     } });
     pageViews.set(target, contentView);
     mainWindow.contentView.addChildView(contentView);
     secureContents(contentView.webContents);
     const createdView = contentView;
+    const rememberPage = (_event, address, isMainFrame = true) => {
+      if (isMainFrame && isAllowedNavigation(address, new Set([manager.state.services?.[target]?.url]))) createdView.lastPageUrl = address;
+    };
+    createdView.webContents.on('did-navigate', rememberPage);
+    createdView.webContents.on('did-navigate-in-page', rememberPage);
+    let recentProcessMetrics = [];
+    const sampleProcess = () => {
+      if (createdView.webContents.isDestroyed()) return;
+      try {
+        const pid = createdView.webContents.getOSProcessId();
+        const metric = app.getAppMetrics().find(item => item.pid === pid);
+        if (metric) recentProcessMetrics = [...recentProcessMetrics.slice(-3), { at: new Date().toISOString(), pid, memory: metric.memory }];
+      } catch { /* Diagnostics cannot change the page lifecycle. */ }
+    };
+    const metricTimer = setInterval(sampleProcess, 5000);
+    metricTimer.unref();
+    createdView.webContents.on('dom-ready', sampleProcess);
+    createdView.webContents.once('destroyed', () => { clearInterval(metricTimer); recentProcessMetrics = []; });
+    createdView.webContents.on('enter-html-full-screen', () => {
+      createdView.htmlFullscreen = true;
+      if (contentView === createdView) layoutContent();
+    });
+    createdView.webContents.on('leave-html-full-screen', () => {
+      createdView.htmlFullscreen = false;
+      if (contentView === createdView) layoutContent();
+    });
+    createdView.webContents.on('did-finish-load', () => {
+      if (target !== 'comfy') applyThemeToContent(createdView);
+    });
     const failed = (reason) => {
       createdView.needsReload = true;
       manager.log(reason);
-      if (activePage === target) void showPage('dashboard');
+      if (activePage === target) void showPage('dashboard').catch(error => manager.log(`返回服务面板失败：${error.message}`));
     };
-    createdView.webContents.on('render-process-gone', (_event, details) => failed(`页面进程退出：${details.reason}`));
+    createdView.webContents.on('render-process-gone', (_event, details) => {
+      if (quitting || details.reason === 'clean-exit') return;
+      const info = rendererFailureDiagnostic(target, details, createdView.lastPageUrl || createdView.webContents.getURL());
+      lastRendererFailure = { ...info, at: new Date().toISOString() };
+      // Capture process metadata only: never request DOM, chat text or credentials.
+      try {
+        const pid = createdView.webContents.getOSProcessId();
+        const metrics = app.getAppMetrics().filter(item => item.pid === pid || item.type === 'GPU').map(item => ({ pid: item.pid, type: item.type, memory: item.memory }));
+        manager.log(`页面崩溃诊断：${JSON.stringify({ ...lastRendererFailure, metrics, recentProcessMetrics, electron: process.versions.electron, chrome: process.versions.chrome })}`);
+      } catch { manager.log(`页面崩溃诊断：${JSON.stringify(lastRendererFailure)}`); }
+      failed(`页面进程退出：${details.reason}（${target}，exitCode=${info.exitCode} / ${info.exitCodeHex}）；后台服务未停止，重新打开页签只恢复页面`);
+    });
     createdView.webContents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => {
       if (isMainFrame && code !== -3) failed(`页面加载失败：${description} (${code})`);
     });
@@ -176,9 +289,12 @@ async function showPage(target) {
   publish();
   try {
     if (contentView.needsReload || !contentView.webContents.getURL() || new URL(contentView.webContents.getURL()).origin !== service.url) {
+      const restoreUrl = contentView.needsReload ? rendererRecoveryUrl(contentView.lastPageUrl, service.url, url) : url;
+      await contentView.webContents.loadURL(restoreUrl);
       contentView.needsReload = false;
-      await contentView.webContents.loadURL(url);
+      if (lastRendererFailure?.page === target) { lastRendererFailure = null; publish(); }
     }
+    if (target !== 'comfy') applyThemeToContent(contentView);
   } catch (error) {
     if (ticket === navigationId) { await showPage('dashboard'); throw error; }
   }
@@ -187,7 +303,7 @@ async function showPage(target) {
 async function connect(existingOnly = false) {
   await manager.connect({ existingOnly });
   if (!quitting) await showPage('canvas');
-  return { ...manager.snapshot(), activePage };
+  return { ...manager.snapshot(), activePage, rendererFailure: lastRendererFailure };
 }
 
 async function createWindow() {
@@ -264,19 +380,21 @@ function registerIPC() {
     },
     'app:open-data': () => application && shell.openPath(application.userData),
     'app:restart': () => requestQuit(true),
-    'app:get-state': () => ({ ...manager.snapshot(), activePage }),
+    'app:get-theme': () => theme,
+    'app:set-theme': (_event, value) => setTheme(value),
+    'app:get-state': () => ({ ...manager.snapshot(), activePage, theme, rendererFailure: lastRendererFailure }),
     'app:connect': () => connect(),
     'app:refresh': () => manager.connect({ existingOnly: true }),
     // 服务启停：只允许改动受管启动器自己拉起的进程。
     'service:start': async (_event, name) => {
       await manager.startService(name);
       await manager.connect({ existingOnly: true }).catch(() => {});
-      return { ...manager.snapshot(), activePage };
+      return { ...manager.snapshot(), activePage, rendererFailure: lastRendererFailure };
     },
     'service:stop': async (_event, name) => {
       await manager.stopService(name);
       await manager.connect({ existingOnly: true }).catch(() => {});
-      return { ...manager.snapshot(), activePage };
+      return { ...manager.snapshot(), activePage, rendererFailure: lastRendererFailure };
     },
     'app:show-page': (_event, target) => showPage(target),
     'app:reload-page': () => {
@@ -288,7 +406,11 @@ function registerIPC() {
   };
   for (const [channel, handler] of Object.entries(handlers)) {
     ipcMain.handle(channel, (event, ...args) => {
-      if (!isTrustedSender(event, mainWindow, rendererUrl)) throw new Error('Untrusted IPC sender');
+      const themeSender = (channel === 'app:get-theme' || channel === 'app:set-theme')
+        && [...pageViews.values()].some((view) => view.webContents === event.sender)
+        && event.senderFrame === event.sender.mainFrame
+        && isAllowedNavigation(event.senderFrame?.url, currentOrigins());
+      if (!isTrustedSender(event, mainWindow, rendererUrl) && !themeSender) throw new Error('Untrusted IPC sender');
       return handler(event, ...args);
     });
   }
@@ -562,10 +684,20 @@ else {
   app.on('window-all-closed', () => { if (!allowQuit) void requestQuit(); });
   app.whenReady().then(async () => {
     app.setAppUserModelId('com.comfycanvas.desktop');
+    // Local minidumps only. Never upload process memory or attach model credentials.
+    if (!testing) {
+      try { crashReporter.start({ uploadToServer: false, compress: true }); }
+      catch (error) { manager.log(`本地崩溃记录未能启用：${error.message}`); }
+    }
+    app.on('child-process-gone', (_event, details) => {
+      if (!quitting && details.reason !== 'clean-exit') manager.log(`子进程异常：${JSON.stringify({ type: details.type, reason: details.reason, exitCode: details.exitCode, name: details.name })}`);
+    });
     if (!testing || isDistributionTest) {
       application = createApplication({ runtimeRoot, userData: app.getPath('userData') });
       manager.root = application.runtimeRoot;
       manager.env = application.env;
+      themeFile = path.join(application.userData, 'theme.json');
+      theme = readPersistedTheme(themeFile) || theme;
       let lastLog = '';
       manager.on('change', (state) => {
         const message = state.logs.at(-1);

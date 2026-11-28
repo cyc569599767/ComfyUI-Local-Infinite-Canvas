@@ -4,6 +4,7 @@ import i18n from "@/i18n";
 import { normalizePromptCloudConfig, useConfigStore, type AiConfig, type WebdavSyncConfig } from "@/stores/use-config-store";
 import { usePromptSourceStore, type PromptSourceSchedule } from "@/stores/use-prompt-source-store";
 import type { PromptSource } from "@/services/api/prompt-source-presets";
+import { getLocalLlmSettings, isLocalLlmSettings, saveLocalLlmSettings, type LocalLlmSettings } from "@/services/api/local-llm";
 
 type AppConfigFile = {
     app: "infinite-canvas";
@@ -12,6 +13,7 @@ type AppConfigFile = {
     secretsStripped?: boolean;
     config: AiConfig;
     webdav: WebdavSyncConfig;
+    localLlm?: LocalLlmSettings;
     promptSources: {
         sources: PromptSource[];
         schedule: PromptSourceSchedule;
@@ -30,10 +32,11 @@ function redactSecrets<T>(value: T): T {
     return result as T;
 }
 
-export function exportAppConfig() {
+export async function exportAppConfig() {
+    const localLlm = await getLocalLlmSettings();
     const { config, webdav } = useConfigStore.getState();
     const { sources, schedule } = usePromptSourceStore.getState();
-    const data: AppConfigFile = redactSecrets({ app: "infinite-canvas", version: 1, exportedAt: new Date().toISOString(), secretsStripped: true, config, webdav, promptSources: { sources, schedule } });
+    const data: AppConfigFile = redactSecrets({ app: "infinite-canvas", version: 1, exportedAt: new Date().toISOString(), secretsStripped: true, config, webdav, promptSources: { sources, schedule }, localLlm });
     saveAs(new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" }), "infinite-canvas-config.json");
 }
 
@@ -44,7 +47,8 @@ export async function importAppConfig(file: File) {
     } catch {
         throw new Error(i18n.t("config.invalidFile"));
     }
-    if (data.app !== "infinite-canvas" || data.version !== 1 || !data.config || !data.webdav || !data.promptSources) throw new Error(i18n.t("config.invalidFile"));
+    if (!data || data.app !== "infinite-canvas" || data.version !== 1 || !data.config || !data.webdav || !data.promptSources) throw new Error(i18n.t("config.invalidFile"));
+    if (data.localLlm !== undefined && !isLocalLlmSettings(data.localLlm)) throw new Error(i18n.t("config.invalidFile"));
     const current = useConfigStore.getState();
     let nextConfig = normalizePromptCloudConfig(data.config);
     if (data.secretsStripped) {
@@ -63,6 +67,8 @@ export async function importAppConfig(file: File) {
         if (!nextConfig.apiKey && current.config.apiKey) nextConfig.apiKey = current.config.apiKey;
     }
     const nextWebdav = data.secretsStripped && !data.webdav.password ? { ...data.webdav, password: current.webdav.password } : data.webdav;
+    // 旧文件没有本地 LLM 字段时不触碰网关；网关保存失败也不覆盖浏览器配置。
+    if (data.localLlm !== undefined) await saveLocalLlmSettings(data.localLlm);
     useConfigStore.setState({ config: nextConfig, webdav: nextWebdav });
     usePromptSourceStore.setState(data.promptSources);
 }

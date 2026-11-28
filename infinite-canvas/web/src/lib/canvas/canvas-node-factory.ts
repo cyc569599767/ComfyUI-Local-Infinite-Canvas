@@ -61,6 +61,7 @@ export function removeBatchImage(node: CanvasNodeData, imageId: string): CanvasN
                   }
                 : {}),
             images,
+            imageTasks: node.metadata?.imageTasks?.filter(task => task.imageId !== imageId),
             count: images.length,
             primaryImageId: removingPrimary ? primary?.id : primaryImageId,
         },
@@ -73,6 +74,7 @@ export function referenceUrl(image: ReferenceImage) {
 
 export function buildImageGenerationMetadata(type: CanvasImageGenerationType, config: AiConfig, count: number, references: ReferenceImage[]): CanvasNodeMetadata {
     return {
+        assetOrigin: "generated",
         generationType: type,
         model: config.model,
         size: config.size,
@@ -88,6 +90,7 @@ export function buildImageGenerationMetadata(type: CanvasImageGenerationType, co
 
 export function buildAudioGenerationMetadata(config: AiConfig): CanvasNodeMetadata {
     return {
+        assetOrigin: "generated",
         model: config.model,
         audioVoice: config.audioVoice,
         audioFormat: config.audioFormat,

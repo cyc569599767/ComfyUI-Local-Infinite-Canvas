@@ -7,6 +7,7 @@ import { workflowModelCompatibilityProblem } from "./workflow-model-compatibilit
 import { isPlainObject, writeJsonAtomic } from "./util.js";
 
 const CREATION_IDS = new Set(ALL_CREATION_WORKFLOWS.map((entry) => entry.id));
+const ANIME_TO_REAL_IDS = new Set(["image-qwen21-anime-to-real", "image-qwen21-anime-to-real-local6"]);
 const REPOSITORY_INPUTS = new Set(["Qwen3TTSModelLoader\u0000model_name", "Qwen3TTSSenseVoiceASR\u0000model_id"]);
 const fieldKey = (nodeId, input) => `${nodeId}\u0000${input}`;
 const normalizePath = (value) => value.replace(/\\/g, "/");
@@ -15,10 +16,15 @@ function modelError(message, status = 400, code = "invalid_workflow_model") {
   return Object.assign(new Error(message), { status, code });
 }
 
+export function isModelConfigurable(entry) {
+  return ANIME_TO_REAL_IDS.has(entry?.id)
+    || (entry?.source?.kind === "creation-reference" && CREATION_IDS.has(entry.id));
+}
+
 export function assertModelConfigurable(entry) {
   if (!entry) throw modelError("工作流不存在", 404, "workflow_not_found");
-  if (entry.source?.kind !== "creation-reference" || !CREATION_IDS.has(entry.id)) {
-    throw modelError("仅创作专用参考工作流支持独立模型配置", 403, "workflow_models_forbidden");
+  if (!isModelConfigurable(entry)) {
+    throw modelError("仅创作专用参考工作流和指定动漫转真人工作流支持独立模型配置", 403, "workflow_models_forbidden");
   }
 }
 
@@ -140,7 +146,7 @@ export function createWorkflowModelOverrideStore({ dataDir, logger } = {}) {
       const next = new Map();
       if (raw.version !== 1 || !isPlainObject(raw.workflows)) throw new Error("模型配置文件格式无效");
       for (const [id, rows] of Object.entries(raw.workflows)) {
-        if (!CREATION_IDS.has(id) || !Array.isArray(rows)) continue;
+        if ((!CREATION_IDS.has(id) && !ANIME_TO_REAL_IDS.has(id)) || !Array.isArray(rows)) continue;
         const values = new Map();
         for (const row of rows) {
           if (!isPlainObject(row) || typeof row.nodeId !== "string" || typeof row.input !== "string" || typeof row.classType !== "string" || !safeRelativeValue(row.value)) continue;

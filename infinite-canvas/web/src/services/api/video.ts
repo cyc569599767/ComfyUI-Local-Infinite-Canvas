@@ -2,13 +2,14 @@ import axios from "axios";
 import { nanoid } from "nanoid";
 
 import i18n from "@/i18n";
+import { isLocalGatewayUrl } from "@/constant/app-mode";
 import { dataUrlToFile, readFileAsDataUrl } from "@/lib/image-utils";
 import { clampVideoSeconds, computeVideoSize, draftLongSideSize, draftShortSideSize, inferVideoRatio } from "@/lib/media-size";
 import { buildAcceleratedReference } from "@/lib/canvas/reference-acceleration";
 import { isFinalVideoResult, isStillImageUrl, rejectStillImageBlob } from "@/lib/video-result";
 import { baseVideoWorkflowId, videoWorkflowId, resolveVideoWorkflowMode } from "@/lib/canvas/video-model-mode";
 import { checkH3CanvasLimit } from "@/lib/canvas/h3-canvas-limit";
-import { getMediaBlob, resolveMediaUrl, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
+import { getMediaBlob, resolveMediaUrl, setMediaBlob, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { imageToDataUrl } from "@/services/image-storage";
 import { boolConfig, buildApiUrl, modelOptionName, resolveModelRequestConfig, resolveModelScript, withLocalProxy, type AiConfig } from "@/stores/use-config-store";
 import { runModelPlugin } from "./model-plugin";
@@ -21,7 +22,7 @@ type VideoResponse = { id: string; status?: string; error?: { message?: string }
 type ApiVideoResponse = VideoResponse | { code?: number | string; data?: VideoResponse | null; msg?: string; message?: string; error?: { message?: string } };
 type ApiEnvelope<T> = T | { code?: number | string; data?: T | null; msg?: string; message?: string; error?: { message?: string } };
 type RequestOptions = { signal?: AbortSignal; params?: Record<string, unknown> };
-type VideoMediaOptions = RequestOptions & { videos?: ReferenceVideo[]; audios?: ReferenceAudio[] };
+type VideoMediaOptions = RequestOptions & { videos?: ReferenceVideo[]; audios?: ReferenceAudio[]; taskId?: string };
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
 
@@ -42,7 +43,7 @@ export type VideoInterpolateParams = { multiplier: 2 | 3 };
 /** 时间线片段：与视频编辑工作台的 EditClip 对齐，source 指向本次上传的第几个文件。 */
 export type VideoMergeClip = { source: number; inPoint: number; outPoint: number; duration: number; start: number; track: number; layer?: number; volume: number };
 export type VideoPreview = { url: string; mime?: string; step?: number; total?: number };
-type WaitOptions = RequestOptions & { onPreview?: (preview: VideoPreview | null) => void; onSteps?: (steps: { step: number; total: number }) => void };
+type WaitOptions = RequestOptions & { cancelOnAbort?: boolean; onPreview?: (preview: VideoPreview | null) => void; onSteps?: (steps: { step: number; total: number }) => void };
 type GeminiInlineData = { bytesBase64Encoded: string; mimeType: string };
 type GeminiVideoOperation = {
     name?: string;
@@ -50,7 +51,21 @@ type GeminiVideoOperation = {
     error?: { message?: string };
     response?: { generateVideoResponse?: { generatedSamples?: Array<{ video?: { uri?: string } }> } };
 };
-export type VideoGenerationTaskState = { status: "pending"; preview?: VideoPreview; steps?: { step: number; total: number } } | { status: "completed"; result: VideoGenerationResult } | { status: "failed"; error: string };
+export type VideoGenerationTaskState = { status: "pending"; preview?: VideoPreview; steps?: { step: number; total: number } } | { status: "completed"; result: VideoGenerationResult } | { status: "failed"; error: string; cancelled?: boolean };
+
+export class VideoTaskError extends Error {
+    constructor(message: string, readonly terminal = false, readonly status?: string) { super(message); this.name = terminal ? "VideoTaskFailed" : "VideoTaskError"; }
+}
+
+export async function ensureVideoTaskSupport(config: AiConfig) {
+    const requestConfig = resolveModelRequestConfig(config, config.model || config.videoModel);
+    if (!isLocalGatewayUrl(requestConfig.baseUrl) || requestConfig.apiFormat !== "openai" || resolveModelScript(config, config.model || config.videoModel)) throw new VideoTaskError("可恢复视频任务仅支持本地网关，不调用云端或模型脚本", true);
+    try {
+        const response = await axios.get(aiApiUrl(requestConfig, "/videos/capabilities"), { headers: aiHeaders(requestConfig), timeout: 5000 });
+        if (response.data?.clientTaskId !== true) throw new Error();
+        if (modelOptionName(config.model || config.videoModel) === "video-h3-pika-lipsync" && response.data?.lipSync !== 1) throw new Error();
+    } catch { throw new VideoTaskError("网关尚未支持视频任务 ID 或连接失败，请检查并更新网关；未提交视频任务", true); }
+}
 
 /** Results for scripted (plugin) video models, which run their own create+poll in one shot at task creation. */
 const pluginVideoResults = new Map<string, VideoGenerationResult>();
@@ -81,7 +96,7 @@ export async function waitForVideoGenerationTask(config: AiConfig, task: VideoGe
             }
             if (state.status === "failed") {
                 options?.onPreview?.(null);
-                throw videoTaskFailed(state.error);
+                throw new VideoTaskError(state.error, true, state.cancelled ? "cancelled" : "failed");
             }
             if (state.preview) options?.onPreview?.(state.preview);
             if (state.steps) options?.onSteps?.(state.steps);
@@ -89,7 +104,7 @@ export async function waitForVideoGenerationTask(config: AiConfig, task: VideoGe
         }
     } catch (error) {
         // 只有用户主动停止才取消远端任务；页面卸载/切换节点仍保留可恢复的视频任务。
-        if (options?.signal?.aborted && options.signal.reason === "user-stop" && task.provider === "openai") {
+        if (options?.cancelOnAbort !== false && options?.signal?.aborted && options.signal.reason === "user-stop" && task.provider === "openai") {
             await cancelVideoGenerationTask(config, task).catch(() => undefined);
         }
         throw error;
@@ -99,20 +114,14 @@ export async function waitForVideoGenerationTask(config: AiConfig, task: VideoGe
 /** Cancel a queued/running gateway video task; safe to call after completion. */
 export async function cancelVideoGenerationTask(config: AiConfig, task: Pick<VideoGenerationTask, "id" | "model">) {
     const requestConfig = resolveModelRequestConfig(config, task.model);
-    await axios.post(aiApiUrl(requestConfig, `/videos/${task.id}/cancel`), {}, {
+    return (await axios.post<{ status: string }>(aiApiUrl(requestConfig, `/videos/${task.id}/cancel`), {}, {
         headers: aiHeaders(requestConfig, "application/json"),
         timeout: 5000,
-    });
+    })).data;
 }
 
 export function isVideoTaskFailed(error: unknown) {
     return error instanceof Error && error.name === "VideoTaskFailed";
-}
-
-function videoTaskFailed(message: string) {
-    const error = new Error(message);
-    error.name = "VideoTaskFailed";
-    return error;
 }
 
 export async function createVideoGenerationTask(config: AiConfig, prompt: string, references: ReferenceImage[] = [], options?: VideoMediaOptions): Promise<VideoGenerationTask> {
@@ -120,6 +129,7 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
     const effectiveMode = resolveVideoWorkflowMode(config, selectedModel, config.videoMode);
     const requestConfig = { ...resolveModelRequestConfig(config, selectedModel), videoMode: effectiveMode };
     const script = resolveModelScript(config, selectedModel);
+    if (options?.taskId && (!/^video_[a-zA-Z0-9_-]{1,100}$/.test(options.taskId) || !isLocalGatewayUrl(requestConfig.baseUrl) || requestConfig.apiFormat !== "openai" || script)) throw new VideoTaskError("可恢复视频任务的 ID 或本地网关配置无效", true);
     if (script) return createPluginVideoTask(requestConfig, selectedModel, script, prompt, references, options);
     assertVideoConfig(requestConfig, requestConfig.model);
     if (requestConfig.apiFormat === "gemini") return createGeminiVideoTask(requestConfig, selectedModel, prompt, references, options);
@@ -323,7 +333,15 @@ function videoPluginResult(result: unknown): VideoGenerationResult {
     throw new Error(apiText("scriptNoVideo"));
 }
 
-export async function storeGeneratedVideo(result: VideoGenerationResult): Promise<UploadedFile> {
+export async function storeGeneratedVideo(result: VideoGenerationResult, storageKey?: string): Promise<UploadedFile> {
+    if (storageKey) {
+        const existing = await getMediaBlob(storageKey);
+        if (existing) return { url: await resolveMediaUrl(storageKey, ""), storageKey, bytes: existing.size, mimeType: existing.type };
+        const blob = result.blob || (result.url ? (await axios.get<Blob>(withLocalProxy(result.url), { responseType: "blob" })).data : undefined);
+        if (!blob) throw new Error(apiText("noPlayableVideo"));
+        await assertVideoBlob(blob);
+        return { url: await setMediaBlob(storageKey, blob), storageKey, bytes: blob.size, mimeType: blob.type };
+    }
     if (result.blob) {
         await assertVideoBlob(result.blob);
         return uploadMediaFile(result.blob, "video");
@@ -363,6 +381,18 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
     const fastDraft = baseVideoWorkflowId(videoWorkflowId(config, model)) === "video-h3-fast";
     const frameMode = config.frameMode || (references.length >= 2 ? "both" : "first");
     const creationH3 = /^creation-video-h3-(768|1080)$/.test(modelOptionName(model));
+    const hyperflow = baseVideoWorkflowId(videoWorkflowId(config, model)) === "video-hyperflow-ref2va-6p2";
+    const lipSync = baseVideoWorkflowId(videoWorkflowId(config, model)) === "video-h3-pika-lipsync";
+    if (lipSync && (mode !== "reference" || references.length + (options?.videos?.length || 0) !== 1 || (options?.audios?.length || 0) !== 1)) {
+        throw new Error("对口型视频需要且仅需要一张人物图片或一段参考视频，以及一段驱动音频。");
+    }
+    if (hyperflow) {
+        const videoCount = options?.videos?.length || 0;
+        const audioCount = options?.audios?.length || 0;
+        if (mode === "text" && (references.length || videoCount || audioCount)) throw new Error("文生视频不使用参考素材，请切换首尾帧或全参考模式。");
+        if (mode === "frames" && (videoCount || audioCount || references.length !== (frameMode === "both" ? 2 : 1))) throw new Error("首尾帧素材数量不符：双帧需要两张图，单帧需要一张图，不能混入视频或音频。");
+        if (mode === "reference" && (!references.length && !videoCount && !audioCount || references.length > 6 || videoCount > 1 || audioCount > 2)) throw new Error("全参考模式至少关联一个素材，最多 6 张图片、1 段视频、2 段音频。");
+    }
     if (creationH3 && (references.length > 9 || (options?.videos?.length || 0) > 3 || (options?.audios?.length || 0) > 3)) throw new Error("创作H3最多支持9张图、3段视频、3段音频，不能静默截断引用。");
     // H3 角色替换的额度与网关绑定一致（6 图 / 1 源视频 / 2 音频）。超限必须报错拒绝：
     // 静默截断会让用户以为第 7 张角色参考也参与了换人，出片后才发现换错了人。
@@ -402,6 +432,7 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
     const audios = await Promise.all(selectedAudios.map((audio) => referenceMediaToFile(audio, "ref.mp3", "invalidReferenceAudio", options)));
     const ratio = inferVideoRatio(config.size || "16:9");
     const body = new FormData();
+    if (options?.taskId) body.append("task_id", options.taskId);
     body.append("model", modelOptionName(model));
     body.append("prompt", prompt);
     body.append("seconds", normalizeVideoSeconds(config.videoSeconds));
@@ -416,7 +447,7 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
     const requestParams = {
         ...(options?.params || config.params || {}),
         ...(!creationH3 && config.videoInterpolation && config.videoInterpolation !== "off" ? { interpolation: config.videoInterpolation } : {}),
-        ...(!creationH3 ? { transition_step: config.videoSelfLiftMode === "quality" ? 5 : 6 } : {}),
+        ...(!creationH3 && !lipSync ? { transition_step: config.videoSelfLiftMode === "quality" ? 5 : 6 } : {}),
         ...(mode === "frames" ? { frameMode } : {}),
     };
     if (Object.keys(requestParams).length) {
@@ -425,18 +456,18 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
     if (mode === "frames") {
         if ((frameMode === "first" || frameMode === "both") && images[0]) {
             body.append("first_frame", images[0], "first.png");
-            body.append("images", images[0], "first.png");
+            if (!hyperflow) body.append("images", images[0], "first.png");
         }
         if (frameMode === "last" || frameMode === "both") {
             const last = frameMode === "both" ? images[1] : images[0];
             if (last) {
                 body.append("last_frame", last, "last.png");
-                body.append("images", last, "last.png");
+                if (!hyperflow) body.append("images", last, "last.png");
             }
         }
     } else if (mode === "reference") {
         images.forEach((file, idx) => {
-            if (!creationH3) body.append("image[]", file, `ref_${idx + 1}.png`);
+            if (!creationH3 && !hyperflow && !lipSync) body.append("image[]", file, `ref_${idx + 1}.png`);
             body.append("images", file, `ref_${idx + 1}.png`);
         });
     }
@@ -450,11 +481,20 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
             body.append("source_duration_seconds", String(durationMs / 1000));
         }
     }
+    options?.signal?.throwIfAborted();
     try {
         const created = unwrapVideoResponse((await axios.post<ApiVideoResponse>(aiApiUrl(config, "/videos"), body, { headers: aiHeaders(config), signal: options?.signal })).data);
+        if (options?.taskId && created.id !== options.taskId) throw new VideoTaskError("网关未返回预存的视频任务 ID；已保留原 ID，未自动重发，请检查网关版本");
         if (!created.id) throw new Error(apiText("noVideoTaskId"));
         return { id: created.id, provider: "openai", model };
     } catch (error) {
+        if (options?.taskId) {
+            if (error instanceof VideoTaskError) throw error;
+            const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+            if (status && status < 500 && ![408, 429].includes(status)) throw new VideoTaskError(readAxiosError(error, apiText("videoTaskCreateFailed")), true);
+            // 回包丢失/超时只能按预存 ID 查询，绝不再次 POST。
+            return { id: options.taskId, provider: "openai", model };
+        }
         throw new Error(readAxiosError(error, apiText("videoTaskCreateFailed")));
     }
 }
@@ -462,6 +502,7 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
 async function pollOpenAIVideoTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationTaskState> {
     try {
         const video = unwrapVideoResponse((await axios.get<ApiVideoResponse>(aiApiUrl(config, `/videos/${task.id}`), { headers: aiHeaders(config), signal: options?.signal })).data);
+        if (task.id.startsWith("video_") && (video.id !== task.id || !["queued", "running", "cancelling", "completed", "failed", "cancelled"].includes(video.status || ""))) throw new VideoTaskError("网关未返回有效视频任务，已保留 ID；未自动重新提交");
         const url = videoResultUrl(video);
         if (url && isFinalVideoResult(video.status)) return { status: "completed", result: await videoResultFromUrl(url, options) };
         if (video.status === "completed") {
@@ -477,7 +518,7 @@ async function pollOpenAIVideoTask(config: AiConfig, task: VideoGenerationTask, 
                 const where = [partial.subfolder, partial.filename].filter(Boolean).join("/");
                 return { status: "failed", error: apiText("videoOutputPartial", { reason, file: where }) };
             }
-            return { status: "failed", error: reason };
+            return { status: "failed", error: reason, cancelled: video.status === "cancelled" };
         }
         const preview = video.preview?.url
             ? {
@@ -493,6 +534,7 @@ async function pollOpenAIVideoTask(config: AiConfig, task: VideoGenerationTask, 
             : undefined;
         return { status: "pending", preview, steps };
     } catch (error) {
+        if (axios.isAxiosError(error) && error.response?.status === 404) throw new VideoTaskError("暂未找到视频任务，已保留任务 ID；重新加载项目可继续查询，不会自动重新提交");
         throw new Error(readAxiosError(error, apiText("videoTaskQueryFailed")));
     }
 }
@@ -617,7 +659,41 @@ async function referenceMediaToFile(item: { name: string; type?: string; url?: s
         }
     }
     if (!blob.size) throw new Error(apiText(errorKey));
-    return new File([blob], item.name || fallbackName, { type: item.type || blob.type || "application/octet-stream" });
+    const { name, type } = await referenceMediaFileInfo(blob, item, fallbackName, errorKey);
+    return new File([blob], name, { type });
+}
+
+/** 资产标题是显示名而非磁盘文件名；只修正上传副本，不改标题、原文件或字节。 */
+async function referenceMediaFileInfo(blob: Blob, item: { name: string; type?: string }, fallbackName: string, errorKey: "invalidReferenceVideo" | "invalidReferenceAudio") {
+    const extensions: Record<string, string> = {
+        "audio/wav": "wav", "audio/x-wav": "wav", "audio/wave": "wav", "audio/vnd.wave": "wav",
+        "audio/mpeg": "mp3", "audio/mp3": "mp3", "audio/mp4": "m4a", "audio/x-m4a": "m4a",
+        "audio/flac": "flac", "audio/x-flac": "flac", "audio/ogg": "ogg", "application/ogg": "ogg", "audio/opus": "opus",
+        "audio/aac": "aac", "audio/x-aac": "aac", "audio/x-ms-wma": "wma", "audio/aiff": "aiff", "audio/x-aiff": "aiff",
+        "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm", "audio/webm": "webm",
+        "video/x-matroska": "mkv", "audio/x-matroska": "mkv", "video/x-msvideo": "avi", "video/x-m4v": "m4v",
+    };
+    const mime = (value = "") => value.split(";", 1)[0].trim().toLowerCase();
+    const blobType = mime(blob.type), itemType = mime(item.type);
+    let type = extensions[blobType] ? blobType : extensions[itemType] ? itemType : blobType || itemType || "application/octet-stream";
+    const name = item.name?.trim() || "";
+    const supported = errorKey === "invalidReferenceAudio"
+        ? /\.(wav|mp3|flac|ogg|opus|m4a|aac|wma|aiff?|mp4|mov|webm|mkv|m4v)$/i
+        : /\.(mp4|mov|webm|mkv|avi|m4v)$/i;
+    if (supported.test(name)) return { name, type };
+    // 历史 Blob 可能没有 MIME。仅识别明确容器头，不把未知内容一律假冒 MP3。
+    if (!extensions[type]) {
+        const bytes = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
+        const text = (start: number, length: number) => String.fromCharCode(...bytes.slice(start, start + length));
+        if (text(0, 4) === "RIFF" && text(8, 4) === "WAVE") type = "audio/wav";
+        else if (text(0, 4) === "fLaC") type = "audio/flac";
+        else if (text(0, 4) === "OggS") type = "audio/ogg";
+        else if (text(0, 3) === "ID3") type = "audio/mpeg";
+        else if (text(4, 4) === "ftyp") type = errorKey === "invalidReferenceAudio" ? "audio/mp4" : "video/mp4";
+    }
+    const extension = extensions[type];
+    // 后端继续探测真实音轨；文件名/MIME 仅用于上传命名，不代替内容校验。
+    return { name: extension ? `${name || fallbackName.replace(/\.[^.]+$/, "")}.${extension}` : name || fallbackName, type };
 }
 
 function normalizeVideoSeconds(value: string) {

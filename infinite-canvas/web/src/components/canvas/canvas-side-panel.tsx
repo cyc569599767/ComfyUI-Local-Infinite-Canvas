@@ -26,18 +26,16 @@ import { usePromptSourceStore } from "@/stores/use-prompt-source-store";
 import { CANVAS_SIDE_PANEL_MAX_WIDTH, CANVAS_SIDE_PANEL_MIN_WIDTH, CANVAS_SIDE_PANEL_MOTION_MS, useCanvasSidePanelStore } from "@/stores/use-canvas-side-panel-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
-import type { StyleRecipe } from "@/stores/use-style-recipe-store";
 
 import type { InsertAssetPayload } from "./asset-picker-modal";
 import { freeCardOutputLabelKey } from "./canvas-free-card-panel";
-import { CanvasStyleRecipesTab } from "./canvas-style-recipes-tab";
 import { useBundleTransfer } from "./use-bundle-transfer";
 import { WorkflowBundleImportModal } from "./workflow-bundle-import-modal";
 
 const PANEL_MOTION_SECONDS = CANVAS_SIDE_PANEL_MOTION_MS / 1000;
 const PANEL_EASE = [0.22, 1, 0.36, 1] as const;
 
-type PanelTab = "canvas" | "assets" | "workflow" | "prompts" | "styles";
+type PanelTab = "canvas" | "assets" | "workflow" | "prompts";
 /** 「工作流」tab 下的子标签：单个工作流（自由卡片）与多工作流组合成的固定功能（应用）。 */
 type WorkflowSubTab = "free" | "app";
 
@@ -51,7 +49,6 @@ type Props = {
     onHoverImage?: (nodeId: string, imageId: string | null) => void;
     onInsertAsset: (payload: InsertAssetPayload) => void;
     onAddFreeCard?: (workflow: FreeWorkflowSummary) => void;
-    onApplyStyleRecipe: (recipe: StyleRecipe) => void;
     /** 把一个「应用」铺到画布上：按步骤摆放工作流卡片并串好连线。 */
     onApplyWorkflowApp?: (app: WorkflowApp) => void;
 };
@@ -74,7 +71,7 @@ const STATUS_COLOR: Record<string, string> = {
     idle: "transparent",
 };
 
-export function CanvasSidePanel({ nodes, selectedNodeIds, onFocusNode, onPreviewNode, onPreviewImage, onHoverNode, onHoverImage, onInsertAsset, onAddFreeCard, onApplyStyleRecipe, onApplyWorkflowApp }: Props) {
+export function CanvasSidePanel({ nodes, selectedNodeIds, onFocusNode, onPreviewNode, onPreviewImage, onHoverNode, onHoverImage, onInsertAsset, onAddFreeCard, onApplyWorkflowApp }: Props) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const [tab, setTab] = useState<PanelTab>("canvas");
@@ -174,12 +171,11 @@ export function CanvasSidePanel({ nodes, selectedNodeIds, onFocusNode, onPreview
                 style={{ width, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
                 data-canvas-no-zoom
             >
-                <div className="flex items-center gap-5 px-4 pt-3.5">
+                <div data-canvas-panel-tabs className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-2 px-4 pt-3.5">
                     <TabButton label={t("canvas.sidePanel.canvas")} active={tab === "canvas"} theme={theme} onClick={() => setTab("canvas")} />
                     <TabButton label={t("canvas.sidePanel.assets")} active={tab === "assets"} theme={theme} onClick={() => setTab("assets")} />
-                    {LOCAL_ONLY ? <TabButton label={t("canvas.sidePanel.workflow")} active={tab === "workflow"} theme={theme} onClick={() => setTab("workflow")} /> : null}
+                    <TabButton label={t("canvas.sidePanel.workflow")} active={tab === "workflow"} theme={theme} onClick={() => setTab("workflow")} />
                     {!LOCAL_ONLY ? <TabButton label={t("canvas.sidePanel.prompts")} active={tab === "prompts"} theme={theme} onClick={() => setTab("prompts")} /> : null}
-                    <TabButton label={t("canvas.styleRecipes.tab")} active={tab === "styles"} theme={theme} onClick={() => setTab("styles")} />
                 </div>
                 <div className="mt-2 min-h-0 flex-1 overflow-hidden">
                     {tab === "canvas" ? (
@@ -215,8 +211,6 @@ export function CanvasSidePanel({ nodes, selectedNodeIds, onFocusNode, onPreview
                                 )}
                             </div>
                         </div>
-                    ) : tab === "styles" ? (
-                        <CanvasStyleRecipesTab theme={theme} onApply={onApplyStyleRecipe} />
                     ) : !LOCAL_ONLY ? (
                         <CanvasPromptsTab onInsert={onInsertAsset} theme={theme} />
                     ) : null}
@@ -229,7 +223,7 @@ export function CanvasSidePanel({ nodes, selectedNodeIds, onFocusNode, onPreview
 
 function TabButton({ label, active, theme, onClick }: { label: string; active: boolean; theme: CanvasTheme; onClick: () => void }) {
     return (
-        <button type="button" onClick={onClick} className="relative pb-1.5 text-sm font-semibold transition-opacity" style={{ color: theme.node.text, opacity: active ? 1 : 0.45 }}>
+        <button type="button" onClick={onClick} aria-pressed={active} className="relative shrink-0 whitespace-nowrap pb-1.5 text-sm font-semibold transition-opacity" style={{ color: theme.node.text, opacity: active ? 1 : 0.45 }}>
             {label}
             {active ? <motion.span layoutId="sidePanelTabIndicator" className="absolute inset-x-0 -bottom-px h-0.5 rounded-full" style={{ background: theme.toolbar.activeText }} transition={{ type: "spring", stiffness: 500, damping: 34 }} /> : null}
         </button>
@@ -242,6 +236,7 @@ function SubTabButton({ label, active, theme, onClick }: { label: string; active
         <button
             type="button"
             onClick={onClick}
+            aria-pressed={active}
             className="rounded-md px-2 py-1 text-xs font-medium transition-colors"
             style={{
                 color: active ? theme.toolbar.activeText : theme.node.muted,

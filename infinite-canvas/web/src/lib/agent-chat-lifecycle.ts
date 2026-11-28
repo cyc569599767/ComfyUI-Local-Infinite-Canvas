@@ -29,6 +29,32 @@ export function createChatPersistence<T>({ save, delayMs = 350, schedule = setTi
     };
 }
 
+/** Keep only the newest streamed patch until the next UI update; final/stop flushes are synchronous. */
+export function createStreamPatchBatcher<T extends object>({ apply, delayMs = 80, schedule = setTimeout, cancel = clearTimeout }: {
+    apply: (id: string, patch: Partial<T>) => void;
+    delayMs?: number;
+    schedule?: (callback: () => void, delay: number) => ReturnType<typeof setTimeout>;
+    cancel?: (timer: ReturnType<typeof setTimeout>) => void;
+}) {
+    let pending: { id: string; patch: Partial<T> } | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const flush = () => {
+        if (timer !== null) cancel(timer);
+        timer = null;
+        const value = pending;
+        pending = null;
+        if (value) apply(value.id, value.patch);
+    };
+    return {
+        stage(id: string, patch: Partial<T>) {
+            if (pending && pending.id !== id) flush();
+            pending = { id, patch: { ...pending?.patch, ...patch } };
+            if (timer === null) timer = schedule(flush, delayMs);
+        },
+        flush,
+    };
+}
+
 /** The unload checkpoint is small, synchronous and sanitized like the persisted store. */
 export function encodeChatRecoveryCheckpoint<T extends HistoryMessage>(id: string, updatedAt: number, messages: T[]): string {
     const serialized = JSON.stringify({ version: 1, id, updatedAt, messages: messages.map(persistChatMessage) });

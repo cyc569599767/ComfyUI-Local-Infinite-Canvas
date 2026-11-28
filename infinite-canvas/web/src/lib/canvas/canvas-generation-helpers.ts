@@ -1,3 +1,4 @@
+import { hasCanvasImageTask } from "./image-tasks";
 import { creationOutputName } from "@/lib/agent/creation-output-names";
 import { LOCAL_GATEWAY_BASE_URL, LOCAL_GATEWAY_CHANNEL_ID } from "@/constant/app-mode";
 import { defaultConfig, resolveModelForCapability, type AiConfig } from "@/stores/use-config-store";
@@ -157,10 +158,14 @@ export function hasResumableVideoTask(node: CanvasNodeData) {
     return node.type === CanvasNodeType.Video && Boolean(node.metadata?.videoTaskId) && !node.metadata?.content;
 }
 
+export function hasResumableModel3DTask(node: CanvasNodeData) {
+    return Boolean(node.metadata?.model3dTaskId) && node.metadata?.status !== "success" && node.metadata?.status !== "idle";
+}
+
 export function resetInterruptedGeneration(nodes: CanvasNodeData[]) {
     return nodes.map((node) =>
         node.metadata?.status === "loading"
-            ? hasResumableVideoTask(node)
+            ? hasCanvasImageTask(node) || nodes.some(child => child.metadata?.imageTaskOriginId === node.id && hasCanvasImageTask(child)) || hasResumableVideoTask(node) || hasResumableModel3DTask(node)
                 ? node
                 : {
                       ...node,
@@ -181,7 +186,7 @@ export function resetInterruptedGeneration(nodes: CanvasNodeData[]) {
 export function clearStaleNodeErrors(nodes: CanvasNodeData[]) {
     const interrupted = i18n.t("canvas.generation.interrupted");
     return nodes.map((node) =>
-        node.metadata?.status === "error" && node.metadata.errorDetails !== interrupted
+        node.metadata?.status === "error" && node.metadata.errorDetails !== interrupted && !hasResumableModel3DTask(node) && !hasCanvasImageTask(node)
             ? { ...node, metadata: { ...node.metadata, status: "idle" as const, errorDetails: undefined } }
             : node,
     );

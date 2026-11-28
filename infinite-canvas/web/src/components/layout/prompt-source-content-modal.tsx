@@ -39,7 +39,15 @@ export function PromptSourceContentModal({ source, onClose }: { source: PromptSo
     }, [source, load]);
 
     const saveAsset = (item: Prompt) => {
-        addAsset({ kind: "text", title: item.title, coverUrl: item.coverUrl, tags: item.tags, source: item.category, data: { content: item.prompt }, metadata: { source: "prompt-library", promptId: item.id, githubUrl: item.githubUrl } });
+        addAsset({
+            kind: "text",
+            title: item.title,
+            coverUrl: item.coverUrl,
+            tags: item.tags,
+            source: item.category,
+            data: { content: item.prompt },
+            metadata: { source: "prompt-library", prompt: item.prompt, promptId: item.id, githubUrl: item.githubUrl },
+        });
         message.success(t("common.addedToAssets"));
     };
 

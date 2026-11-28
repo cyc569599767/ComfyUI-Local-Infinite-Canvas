@@ -88,6 +88,13 @@ function applyTransform(value, binding) {
       }
       return resolution;
     }
+    case "realismStrength": {
+      const strength = Number(value);
+      if (!["number", "string"].includes(typeof value) || !String(value).trim() || !Number.isFinite(strength) || strength < 0 || strength > 2) {
+        throw new BindingError("真人化 LoRA 强度必须为 0 到 2 之间的数值。", { code: "invalid_parameter" });
+      }
+      return strength;
+    }
     case "lyricsOrSpace":
       return String(value ?? "").trim() ? String(value) : " ";
     case "qwenSigmas":

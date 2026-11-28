@@ -3,7 +3,7 @@
  * 会话、审批、停止和进度按工作台隔离。只共享 promptCloudApis 和画布能力。
  */
 import { buildAgentCreationTask, type AgentCreationSeed } from "@/lib/agent/agent-creation-task";
-import { applyApprovedCanvasOps } from "@/lib/agent-chat-lifecycle";
+import { applyApprovedCanvasOps, createStreamPatchBatcher } from "@/lib/agent-chat-lifecycle";
 import { readAgentChatResponse, redactAgentError, type StreamDelta } from "@/lib/agent-chat-stream";
 import { rebuildChatHistory } from "@/lib/agent-chat-history";
 import { resolveAgentRuntime } from "@/lib/agent-cloud-config";
@@ -12,7 +12,7 @@ import { requestAgentChat } from "@/services/api/agent-cloud";
 import { canvasFeatureCatalog, cloudTools, compactCanvasState } from "@/components/agent/agent-cloud-shared";
 import { activePromptCloudApi, useConfigStore } from "@/stores/use-config-store";
 import { useAgentStore } from "@/stores/use-agent-store";
-import { useCreationAgentStore, type CreationConversation } from "@/stores/use-creation-agent-store";
+import { CreationStorageError, flushCreationAgentStore, useCreationAgentStore, type CreationConversation } from "@/stores/use-creation-agent-store";
 import type { AgentChatMessageItem } from "@/components/agent/agent-chat-message";
 import { CREATION_STAGES, currentCreationStage, guardCreationOps, inspectCreationStage, inspectCreationExecution, validateCreationPlan, expectedStageIds, type CreationPipelineState, type SkillPipelineConfig, type CreationStageId } from "@/lib/agent/creation-pipeline";
 import { loadCreationSkill, loadCreationSkillReference, listCreationSkills, type SkillFileOverrides } from "@/lib/agent/creation-skills";
@@ -382,6 +382,7 @@ export function discardCreationRevision(projectNodeId: string) { settleCreationR
 export function startCreationRun(seed: AgentCreationSeed): string {
     const store = useCreationAgentStore.getState();
     if (!store.hydrated || !useCreationPipelineStore.getState().hydrated) throw new Error("创作会话或技能编排正在初始化，请稍后重试。");
+    if (store.storageError) throw new Error("创作历史尚未完成保存，请先使用“仅重试本地保存”，成功后再继续项目。");
     if (!seed.userMessage && seed.createVideos && !seed.createImages) throw new Error("视频制作必须先完成设定图，请开启素材图片生成。");
     if (seed.userMessage !== undefined && !seed.userMessage.trim()) throw new Error("请输入项目聊天消息。");
     if (!seed.userMessage && !seed.idea.trim()) throw new Error("请先输入故事想法或原文。");
@@ -441,7 +442,9 @@ export function startCreationRun(seed: AgentCreationSeed): string {
 
     void (async () => {
         let liveId: string | null = null;
-        let allReasoning = "";
+        // One reasoning transcript per response, never copy all earlier rounds into each new message.
+        let roundReasoning = "";
+        let requestedResponse = false;
         let executedTools = 0;
         let narrationRetries = 0;
         let lastContinuationKey = creationProgressKey(task);
@@ -455,7 +458,11 @@ export function startCreationRun(seed: AgentCreationSeed): string {
             }
             return liveId;
         };
+        const streamUpdates = createStreamPatchBatcher<AgentChatMessageItem>({
+            apply: (id, patch) => useCreationAgentStore.getState().patchMessage(conversationId, id, patch),
+        });
         const patchLive = (patch: Partial<AgentChatMessageItem>) => {
+            streamUpdates.flush();
             if (liveId) useCreationAgentStore.getState().patchMessage(conversationId, liveId, patch);
         };
         try {
@@ -483,6 +490,11 @@ export function startCreationRun(seed: AgentCreationSeed): string {
                     }
                 }
                 let roundContent = "";
+                roundReasoning = "";
+                // Backpressure at round boundaries; storage failure must not start more tool work.
+                if (requestedResponse) await flushCreationAgentStore({ signal: task.controller.signal });
+                readTarget(task);
+                requestedResponse = true;
                 const response = await requestAgentChat(runtime, {
                     model: runtime.model, messages: apiMessages,
                     tools: task.userChat ? creationTools().filter((tool) => ["canvas_get_state", "canvas_get_features", "creation_get_pipeline", "skill", "skill_reference"].includes(tool.function.name)) : creationTools(), tool_choice: "auto", stream: true,
@@ -492,20 +504,22 @@ export function startCreationRun(seed: AgentCreationSeed): string {
                     onDelta: (delta: StreamDelta) => {
                         if (task.controller.signal.aborted) return;
                         if (delta.reasoning) {
-                            allReasoning += delta.reasoning;
-                            ensureLive(); patchLive({ reasoning: allReasoning });
+                            roundReasoning += delta.reasoning;
+                            streamUpdates.stage(ensureLive(), { reasoning: roundReasoning });
                         }
                         if (delta.content) {
                             roundContent += delta.content;
-                            ensureLive(); patchLive({ text: !task.userChat && !executedTools ? "正在读取模型响应；尚未收到本轮实际操作调用。" : roundContent });
+                            streamUpdates.stage(ensureLive(), { text: roundContent, meta: !task.userChat && !executedTools ? "模型响应内容；尚未收到本轮实际操作调用。" : undefined });
                         }
                     },
                 });
+                streamUpdates.flush();
+                await flushCreationAgentStore({ signal: task.controller.signal });
                 readTarget(task);
                 if (reply.toolCalls.length) {
                     apiMessages.push({ role: "assistant", content: reply.content || null, provider_metadata: reply.providerMetadata,
                         ...(reply.reasoning ? { reasoning_content: reply.reasoning } : {}), tool_calls: reply.toolCalls.map((call) => ({ ...call, type: "function" })) });
-                    if (liveId) patchLive({ text: reply.content || "", streamId: undefined });
+                    if (liveId) patchLive({ text: reply.content || "", meta: undefined, streamId: undefined });
                     liveId = null;
                     for (const call of reply.toolCalls) {
                         const name = call.function?.name || "";
@@ -586,7 +600,7 @@ export function startCreationRun(seed: AgentCreationSeed): string {
                         if (!next) verifiedAnswer = task.videos ? "12阶段已完成，视频片段已核验。可打开视频剪辑台合成成片；尚未自动合成。" : "12阶段已完成，本次所需产物已核验。";
                     }
                 }
-                ensureLive(); patchLive({ text: verifiedAnswer, reasoning: allReasoning || undefined, streamId: undefined });
+                ensureLive(); patchLive({ text: verifiedAnswer, reasoning: roundReasoning || undefined, meta: undefined, streamId: undefined });
                 liveId = null;
                 saveProgress(task, "ready", verifiedAnswer.slice(-2600));
                 return;
@@ -595,12 +609,20 @@ export function startCreationRun(seed: AgentCreationSeed): string {
         } catch (error) {
             if (liveId) patchLive({ streamId: undefined });
             const stopped = task.controller.signal.aborted;
-            const text = stopped ? task.stopReason : redactAgentError(error instanceof Error ? error.message : String(error), runtime.apiKey);
-            store.appendMessage(conversationId, { id: creationId("creation-status"), role: stopped ? "system" : "error", text, turnId });
-            saveProgress(task, "error", text, text);
+            if (!stopped && error instanceof CreationStorageError) {
+                // 持久化故障通过独立存储提示报告，不伪装成模型/创作失败。
+                saveProgress(task, "ready", "自动推进已暂停。历史保存成功后可手动继续项目。", undefined);
+            } else {
+                const text = stopped ? task.stopReason : redactAgentError(error instanceof Error ? error.message : String(error), runtime.apiKey);
+                store.appendMessage(conversationId, { id: creationId("creation-status"), role: stopped ? "system" : "error", text, turnId });
+                saveProgress(task, "error", text, text);
+            }
         } finally {
+            streamUpdates.flush();
             unsubscribe();
             task.pendingApproval?.resolve(false);
+            try { await flushCreationAgentStore({ signal: task.controller.signal }); }
+            catch { /* 独立存储提示保留dirty；停止只结束等待，不取消写入或改业务终态。 */ }
             if (tasks.get(seed.projectNodeId) === task) {
                 tasks.delete(seed.projectNodeId);
                 store.endRun(seed.projectNodeId);
